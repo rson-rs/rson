@@ -17,7 +17,7 @@ exclude = [".github"]
 [dependencies]
 serde = "1"
 syn = { version = "2.0", features = ["full", "extra-traits", "clone-impls"] }
-proc-macro2 = "1.0"
+proc-macro2 = { version = "1.0", features = ["span-locations"] }
 thiserror = "2.0"
 paste = "1.0"
 itoa = "1.0"

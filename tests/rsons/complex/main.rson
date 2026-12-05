@@ -1,0 +1,29 @@
+use package::user::{User, UserRole}
+use super::user::address::{self, Address};
+
+let default_address = address;
+let user = User {
+    id: 1,
+    name: "Alice",
+    email: "alice@example.com",
+    is_active: false,
+    scores: [98, 87, 92],
+    address: default_address,
+    ..
+};
+
+[
+    user,
+    User {
+        id: 2,
+        name: "Bob",
+        email: "bob@example.com",
+        address: Address {
+            street: "456 Rust St.",
+            city: user.address.city,
+            zip: 10002,
+        },
+        role: UserRole::Admin,
+        ..user
+    }
+]

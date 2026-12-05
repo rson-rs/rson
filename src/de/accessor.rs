@@ -1,6 +1,7 @@
-use serde::de::{DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess};
-use serde::{Deserialize, Deserializer};
-use syn::{Expr, ExprCall, ExprPath, Ident};
+use serde::Deserializer;
+use serde::de::value::StringDeserializer;
+use serde::de::{DeserializeSeed, EnumAccess, IntoDeserializer, MapAccess, SeqAccess, VariantAccess};
+use syn::{Expr, ExprCall, Ident};
 
 use super::RsonDeserializer;
 use super::error::{RsonDeError, RsonDeResult};
@@ -29,32 +30,45 @@ impl<'a, 'de> SeqAccess<'de> for RsonSeqAccessor<'a> {
     where
         T: DeserializeSeed<'de>,
     {
-        if let Some(elem) = self.elems.get(self.index) {
-            let expr = check_and_resolve_expr(self.parser, elem)?
-                .ok_or_else(|| RsonDeError::Serde(format!("Unsupported sequence type for {elem:?}")))?;
+        let Some(elem) = self.elems.get(self.index) else {
+            return Ok(None);
+        };
+        self.index += 1;
 
-            let deserializer = RsonDeserializer::new_with_expr(self.parser, expr);
-            self.index += 1;
-            Ok(Some(seed.deserialize(deserializer)?))
-        } else {
-            Ok(None)
-        }
+        let deserializer = RsonDeserializer::new_with_expr(self.parser, elem);
+        seed.deserialize(deserializer).map(Some).map_err(|err| err.at(*elem))
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.elems.len() - self.index)
     }
 }
 
 pub struct RsonMapAccessor<'a> {
     parser: &'a RsonParser,
-    elems: Vec<&'a Expr>,
+    elems: Vec<(&'a Expr, &'a Expr)>,
     index: usize,
 }
 
 impl<'a> RsonMapAccessor<'a> {
-    pub fn new(parser: &'a RsonParser, elems: impl IntoIterator<Item = &'a Expr>) -> Self {
+    pub fn new(parser: &'a RsonParser, elems: impl IntoIterator<Item = (&'a Expr, &'a Expr)>) -> Self {
         Self {
             parser,
             elems: elems.into_iter().collect(),
             index: 0,
         }
+    }
+
+    pub fn from_pairs(parser: &'a RsonParser, pairs: impl IntoIterator<Item = &'a Expr>) -> RsonDeResult<Self> {
+        let elems = pairs
+            .into_iter()
+            .map(|pair| match pair {
+                Expr::Tuple(tuple) if tuple.elems.len() == 2 => Ok((&tuple.elems[0], &tuple.elems[1])),
+                _ => Err(RsonDeError::unexpected("`(key, value)` pair", pair)),
+            })
+            .collect::<RsonDeResult<Vec<_>>>()?;
+
+        Ok(Self::new(parser, elems))
     }
 }
 
@@ -65,41 +79,29 @@ impl<'a, 'de> MapAccess<'de> for RsonMapAccessor<'a> {
     where
         K: DeserializeSeed<'de>,
     {
-        if let Some(elem) = self.elems.get(self.index) {
-            if let Expr::Tuple(tuple) = elem
-                && tuple.elems.len() == 2
-            {
-                let key_expr = &tuple.elems[0];
-                let key_expr = check_and_resolve_expr(self.parser, key_expr)?
-                    .ok_or_else(|| RsonDeError::Serde(format!("Unsupported map key type for {key_expr:?}")))?;
+        let Some((key_expr, _)) = self.elems.get(self.index) else {
+            return Ok(None);
+        };
 
-                let deserializer = RsonDeserializer::new_with_expr(self.parser, key_expr);
-                return Ok(Some(seed.deserialize(deserializer)?));
-            }
-
-            Err(RsonDeError::Serde(format!("Unsupported map type for {elem:?}")))
-        } else {
-            Ok(None)
-        }
+        let deserializer = RsonDeserializer::new_with_expr(self.parser, key_expr);
+        seed.deserialize(deserializer)
+            .map(Some)
+            .map_err(|err| err.at(*key_expr))
     }
 
     fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
     where
         V: DeserializeSeed<'de>,
     {
-        let elem = &self.elems[self.index];
-        if let Expr::Tuple(tuple) = elem {
-            let val_expr = &tuple.elems[1];
-            let val_expr = check_and_resolve_expr(self.parser, val_expr)?
-                .ok_or_else(|| RsonDeError::Serde(format!("Unsupported map val type for {val_expr:?}")))?;
+        let (_, val_expr) = self.elems[self.index];
+        self.index += 1;
 
-            let deserializer = RsonDeserializer::new_with_expr(self.parser, val_expr);
-            self.index += 1;
+        let deserializer = RsonDeserializer::new_with_expr(self.parser, val_expr);
+        seed.deserialize(deserializer).map_err(|err| err.at(val_expr))
+    }
 
-            Ok(seed.deserialize(deserializer)?)
-        } else {
-            Err(RsonDeError::Serde(format!("Unsupported map type for {elem:?}")))
-        }
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.elems.len() - self.index)
     }
 }
 
@@ -126,31 +128,27 @@ impl<'a, 'de> MapAccess<'de> for RsonFieldMapAccessor<'a> {
     where
         K: DeserializeSeed<'de>,
     {
-        if let Some((field, _)) = self.elems.get(self.index) {
-            let expr = Expr::Path(ExprPath {
-                attrs: vec![],
-                qself: None,
-                path: (*field).clone().into(),
-            });
-            let deserializer = RsonDeserializer::new_with_expr(self.parser, &expr);
-            Ok(Some(seed.deserialize(deserializer)?))
-        } else {
-            Ok(None)
-        }
+        let Some((field, _)) = self.elems.get(self.index) else {
+            return Ok(None);
+        };
+
+        let deserializer: StringDeserializer<RsonDeError> = field.to_string().into_deserializer();
+        seed.deserialize(deserializer).map(Some).map_err(|err| err.at(*field))
     }
 
     fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
     where
         V: DeserializeSeed<'de>,
     {
-        let (_, val_expr) = &self.elems[self.index];
-        let val_expr = check_and_resolve_expr(self.parser, val_expr)?
-            .ok_or_else(|| RsonDeError::Serde(format!("Unsupported field map val type for {val_expr:?}")))?;
-
-        let deserializer = RsonDeserializer::new_with_expr(self.parser, val_expr);
+        let (_, val_expr) = self.elems[self.index];
         self.index += 1;
 
-        seed.deserialize(deserializer)
+        let deserializer = RsonDeserializer::new_with_expr(self.parser, val_expr);
+        seed.deserialize(deserializer).map_err(|err| err.at(val_expr))
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.elems.len() - self.index)
     }
 }
 
@@ -181,7 +179,10 @@ impl<'a, 'de> VariantAccess<'de> for RsonEnumAccessor<'a> {
     type Error = RsonDeError;
 
     fn unit_variant(self) -> Result<(), Self::Error> {
-        Deserialize::deserialize(self.deserializer)
+        match self.deserializer.current_expr {
+            Expr::Path(_) | Expr::Lit(_) => Ok(()),
+            expr => Err(RsonDeError::unexpected("unit variant", expr)),
+        }
     }
 
     fn newtype_variant_seed<T>(self, seed: T) -> Result<T::Value, Self::Error>
@@ -191,13 +192,10 @@ impl<'a, 'de> VariantAccess<'de> for RsonEnumAccessor<'a> {
         let expr = self.deserializer.current_expr;
         match expr {
             Expr::Call(ExprCall { args, .. }) if args.len() == 1 => {
-                return seed.deserialize(self.deserializer.duplicate_for_expr(&args[0]));
+                seed.deserialize(self.deserializer.duplicate_for_expr(&args[0]))
             },
-            _ => (),
+            _ => Err(RsonDeError::unexpected("newtype variant", expr)),
         }
-        Err(RsonDeError::Serde(format!(
-            "Unsupported newtupe enum variant for {expr:?}"
-        )))
     }
 
     fn tuple_variant<V>(self, len: usize, visitor: V) -> Result<V::Value, Self::Error>
@@ -213,21 +211,4 @@ impl<'a, 'de> VariantAccess<'de> for RsonEnumAccessor<'a> {
     {
         self.deserializer.deserialize_struct("", fields, visitor)
     }
-}
-
-pub fn check_and_resolve_expr<'a>(parser: &'a RsonParser, expr: &'a Expr) -> RsonDeResult<Option<&'a Expr>> {
-    Ok(Some(match expr {
-        Expr::Array(_)
-        | Expr::Call(_)
-        | Expr::Lit(_)
-        | Expr::Macro(_)
-        | Expr::Range(_)
-        | Expr::Repeat(_)
-        | Expr::Struct(_)
-        | Expr::Tuple(_)
-        | Expr::Unary(_) => expr,
-        Expr::Field(field) => parser.find_field_init_expr(&field.base, &field.member)?,
-        Expr::Path(path) => parser.find_var_init_expr(expr, &path.path)?,
-        _ => return Ok(None),
-    }))
 }

@@ -9,9 +9,11 @@ use serde::{Serialize, Serializer};
 
 use self::error::{RsonSerError, RsonSerResult};
 use self::formatter::{CompactFormatter, Formatter, PrettyFormatter};
+use self::probe::is_nested_none;
 
 pub mod error;
 pub mod formatter;
+mod probe;
 
 pub fn to_string_compact<T: ?Sized + Serialize>(value: &T) -> RsonSerResult<String> {
     compact().to_string(value)
@@ -326,9 +328,10 @@ where
     where
         T: ?Sized + serde::Serialize,
     {
-        self.formatter.begin_some(&mut self.writer)?;
+        let explicit = is_nested_none(value);
+        self.formatter.begin_some(&mut self.writer, explicit)?;
         value.serialize(&mut *self)?;
-        self.formatter.end_some(&mut self.writer)?;
+        self.formatter.end_some(&mut self.writer, explicit)?;
         Ok(())
     }
 
@@ -387,7 +390,7 @@ where
 
     fn serialize_tuple(self, _len: usize) -> Result<Self::SerializeTuple, Self::Error> {
         self.formatter.begin_tuple(&mut self.writer)?;
-        Ok(RsonCompoundSerializer::new(self))
+        Ok(RsonCompoundSerializer::new(self).with_plain_tuple())
     }
 
     fn serialize_tuple_struct(
@@ -447,6 +450,7 @@ pub struct RsonCompoundSerializer<'a, W: 'a, F: 'a> {
     current_element_index: usize,
     to_skip_struct_fields: Vec<String>,
     rest_struct_var: Option<String>,
+    is_plain_tuple: bool,
 }
 
 impl<'a, W, F> RsonCompoundSerializer<'a, W, F>
@@ -460,7 +464,13 @@ where
             current_element_index: 0,
             to_skip_struct_fields: Vec::new(),
             rest_struct_var: None,
+            is_plain_tuple: false,
         }
+    }
+
+    fn with_plain_tuple(mut self) -> Self {
+        self.is_plain_tuple = true;
+        self
     }
 
     fn with_rest_struct(mut self, to_skip_fields: Vec<String>, rest_var: Option<String>) -> Self {
@@ -561,6 +571,9 @@ where
     }
 
     fn end(mut self) -> Result<Self::Ok, Self::Error> {
+        if self.is_plain_tuple && self.current_element_index == 1 {
+            self.ser.formatter.end_single_tuple_value(&mut self.ser.writer)?;
+        }
         self.ser.formatter.end_tuple(&mut self.ser.writer)?;
         self.locate_end_seq_element();
         Ok(())

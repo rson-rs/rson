@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 use std::fs::File;
+use std::process::ExitCode;
 
 use rson_rs::old::de::from_reader;
 use serde_derive::Deserialize;
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 struct Config {
     boolean: bool,
     float: f32,
@@ -14,22 +16,24 @@ struct Config {
 }
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 struct Nested {
     a: String,
     b: char,
 }
 
-fn main() {
+fn main() -> ExitCode {
     let input_path = format!("{}/examples/example.rson", env!("CARGO_MANIFEST_DIR"));
-    let f = File::open(&input_path).expect("Failed opening file");
-    let config: Config = match from_reader(f) {
-        Ok(x) => x,
-        Err(e) => {
-            println!("Failed to load config: {}", e);
+    let file = File::open(&input_path).expect("Failed opening file");
 
-            ::std::process::exit(1);
+    match from_reader::<_, Config>(file) {
+        Ok(config) => {
+            println!("Config: {config:?}");
+            ExitCode::SUCCESS
         },
-    };
-
-    println!("Config: {config:?}");
+        Err(err) => {
+            println!("Failed to load config: {err}");
+            ExitCode::FAILURE
+        },
+    }
 }

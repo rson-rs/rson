@@ -1,0 +1,13 @@
+struct Address {
+    street: String,
+    city: String,
+    zip: i32
+}
+
+let city = "Rustville";
+
+Address {
+    street: "123 Rust St.",
+    city,
+    zip: 10001
+}

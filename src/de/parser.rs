@@ -1,11 +1,14 @@
 use std::collections::{HashMap, HashSet};
+use std::ptr;
 use std::str::FromStr;
 
-use proc_macro2::{Spacing, TokenStream, TokenTree};
-use syn::parse::Parser;
-use syn::{Expr, ExprCall, ExprPath, Member, Pat, Stmt};
+use syn::parse::{Parse, ParseStream, Parser};
+use syn::punctuated::Punctuated;
+use syn::{Expr, ExprCall, ExprMacro, ExprPath, Local, Macro, Member, Pat, Stmt, StmtMacro, Token};
 
-use crate::de::error::{RsonDeError, RsonDeResult};
+use crate::de::error::{RsonDeError, RsonDeResult, snippet};
+
+const MAX_RESOLVE_DEPTH: usize = 128;
 
 #[derive(Debug, Default, Clone)]
 pub struct RsonParser {
@@ -24,23 +27,32 @@ impl FromStr for RsonParser {
 
 impl RsonParser {
     pub fn new(mut statements: Vec<Stmt>) -> RsonDeResult<Self> {
-        let mut return_expr = None;
-
-        if let Some(stmt) = statements.pop() {
-            if let Stmt::Expr(current_expr, None) = stmt {
-                return_expr = Some(current_expr);
-            } else {
+        let return_expr = match statements.pop() {
+            Some(Stmt::Expr(expr, None)) => Some(expr),
+            Some(Stmt::Macro(StmtMacro {
+                attrs,
+                mac,
+                semi_token: None,
+            })) => Some(Expr::Macro(ExprMacro { attrs, mac })),
+            Some(stmt) => {
                 statements.push(stmt);
-            }
-        }
+                None
+            },
+            None => None,
+        };
 
         let mut vars = HashMap::new();
 
         for stmt in statements {
-            if let Stmt::Local(local) = stmt
-                && let (Pat::Ident(ident), Some(init)) = (local.pat, local.init)
-            {
-                vars.insert(ident.ident.to_string(), init.expr);
+            match stmt {
+                Stmt::Local(Local {
+                    pat: Pat::Ident(pat),
+                    init: Some(init),
+                    ..
+                }) if init.diverge.is_none() => {
+                    vars.insert(pat.ident.to_string(), init.expr);
+                },
+                stmt => return Err(RsonDeError::unsupported_stmt(&stmt)),
             }
         }
 
@@ -56,6 +68,25 @@ impl RsonParser {
         self.vars.get(var_name.as_ref()).map(AsRef::as_ref)
     }
 
+    pub fn resolve_expr<'a>(&'a self, mut expr: &'a Expr) -> RsonDeResult<&'a Expr> {
+        for _ in 0..MAX_RESOLVE_DEPTH {
+            let resolved = match expr {
+                Expr::Field(field) => self.find_field_init_expr(&field.base, &field.member)?,
+                Expr::Path(path) => self.find_var_init_expr(expr, &path.path)?,
+                Expr::Paren(paren) => &paren.expr,
+                Expr::Group(group) => &group.expr,
+                _ => return Ok(expr),
+            };
+
+            if ptr::eq(resolved, expr) {
+                return Ok(expr);
+            }
+            expr = resolved;
+        }
+
+        Err(RsonDeError::parse("Too deep or recursive variable definition", expr))
+    }
+
     pub fn find_field_init_expr<'a>(&'a self, base: &'a Expr, member: &Member) -> RsonDeResult<&'a Expr> {
         let mut state = FindInitState::default();
         self.find_field_init_expr_inner(base, member, &mut state, false)
@@ -68,68 +99,54 @@ impl RsonParser {
         state: &mut FindInitState,
         nested: bool,
     ) -> RsonDeResult<&'a Expr> {
+        state.enter(base)?;
+
         let mut base_init = match base {
             Expr::Field(field) => self.find_field_init_expr_inner(&field.base, &field.member, state, true)?,
             Expr::Path(path) => self.find_var_init_expr_inner(base, &path.path, state, nested)?,
-            _ => {
-                return Err(RsonDeError::Parse(format!(
-                    "Invalid base expr {base:?} for member {member:?}"
-                )));
-            },
+            _ => return Err(RsonDeError::unexpected("variable or field access", base)),
         };
 
         loop {
-            match base_init {
-                Expr::Field(_) => (),
+            state.enter(base_init)?;
+
+            base_init = match base_init {
+                Expr::Field(field) => self.find_field_init_expr_inner(&field.base, &field.member, state, true)?,
                 Expr::Path(path) if path.path.segments.len() > 1 || is_expr_path_none(base_init) => {
                     return Ok(base_init);
                 },
-                Expr::Path(_) => (),
-                _ => break,
-            }
-
-            match base_init {
-                Expr::Field(field) => {
-                    base_init = self.find_field_init_expr_inner(&field.base, &field.member, state, true)?;
-                },
                 Expr::Path(path) => {
-                    base_init = self.find_var_init_expr_inner(base_init, &path.path, state, true)?;
+                    let init = self.find_var_init_expr_inner(base_init, &path.path, state, true)?;
+                    if ptr::eq(init, base_init) {
+                        return Err(match path.path.get_ident() {
+                            Some(ident) => RsonDeError::unknown_var(ident),
+                            None => RsonDeError::unexpected("variable", base_init),
+                        });
+                    }
+                    init
                 },
-                _ => unreachable!(),
-            }
+                Expr::Paren(paren) => &paren.expr,
+                _ => break,
+            };
         }
 
-        match base_init {
-            Expr::Struct(struct_expr) => {
-                let Member::Named(ident) = member else {
-                    return Err(RsonDeError::Parse(format!(
-                        "Invalid member {member:?} for struct {struct_expr:?}"
-                    )));
-                };
-                struct_expr
-                    .fields
-                    .iter()
-                    .find(|field| &field.member == member)
-                    .map(|field| &field.expr)
-                    .ok_or_else(|| RsonDeError::Parse(format!("Field `{ident}` for struct {struct_expr:?} not found")))
-            },
-            Expr::Tuple(tuple) => {
-                let Member::Unnamed(index) = member else {
-                    return Err(RsonDeError::Parse(format!(
-                        "Invalid member {member:?} for tuple {tuple:?}"
-                    )));
-                };
-                let index = index.index as usize;
+        let field_init = match (base_init, member) {
+            (Expr::Struct(struct_expr), Member::Named(_)) => struct_expr
+                .fields
+                .iter()
+                .find(|field| &field.member == member)
+                .map(|field| &field.expr),
+            (Expr::Tuple(tuple), Member::Unnamed(index)) => tuple.elems.get(index.index as usize),
+            _ => None,
+        };
 
-                tuple
-                    .elems
-                    .get(index)
-                    .ok_or_else(|| RsonDeError::Parse(format!("Index `{index}` for tuple {tuple:?} not found")))
-            },
-            _ => Err(RsonDeError::Parse(format!(
-                "Invalid base initialization expr {base_init:?} for member {member:?}"
-            ))),
-        }
+        field_init.ok_or_else(|| {
+            let name = match member {
+                Member::Named(ident) => ident.to_string(),
+                Member::Unnamed(index) => index.index.to_string(),
+            };
+            RsonDeError::parse(format!("No field `{name}` in `{}`", snippet(base_init)), member)
+        })
     }
 
     pub fn find_var_init_expr<'a>(&'a self, source: &'a Expr, path: &syn::Path) -> RsonDeResult<&'a Expr> {
@@ -144,6 +161,8 @@ impl RsonParser {
         state: &mut FindInitState,
         nested: bool,
     ) -> RsonDeResult<&'a Expr> {
+        state.enter(source)?;
+
         let Some(name) = path.get_ident().map(|ident| ident.to_string()) else {
             // Not a var
             return Ok(source);
@@ -156,7 +175,10 @@ impl RsonParser {
 
         if !nested {
             if state.watched_names.contains(&name) {
-                return Err(RsonDeError::Parse(format!("Recursive var `{name}`: {state:?}")));
+                return Err(RsonDeError::parse(
+                    format!("Variable `{name}` is defined recursively"),
+                    source,
+                ));
             }
             state.watched_names.insert(name);
         }
@@ -164,7 +186,7 @@ impl RsonParser {
         let init = init.as_ref();
         match init {
             Expr::Field(field) => self.find_field_init_expr_inner(&field.base, &field.member, state, false),
-            Expr::Path(path) => self.find_var_init_expr_inner(source, &path.path, state, false),
+            Expr::Path(path) => self.find_var_init_expr_inner(init, &path.path, state, false),
             _ => Ok(init),
         }
     }
@@ -173,6 +195,17 @@ impl RsonParser {
 #[derive(Debug, Default)]
 pub struct FindInitState {
     pub watched_names: HashSet<String>,
+    pub depth: usize,
+}
+
+impl FindInitState {
+    fn enter(&mut self, expr: &Expr) -> RsonDeResult<()> {
+        self.depth += 1;
+        if self.depth > MAX_RESOLVE_DEPTH {
+            return Err(RsonDeError::parse("Too deep or recursive variable definition", expr));
+        }
+        Ok(())
+    }
 }
 
 pub fn is_expr_path_none(expr: &Expr) -> bool {
@@ -202,51 +235,25 @@ pub fn expected_func_call_args(expr: &Expr, name: impl AsRef<str>, args_count: u
     None
 }
 
-pub fn make_tuples_from_map_macro(tokens: TokenStream) -> String {
-    let mut map_tuples = String::from("(");
-    let mut separate_value = true;
-    let mut value = String::new();
+pub fn is_map_macro(mac: &Macro) -> bool {
+    mac.path.get_ident().map(|ident| ident == "map").unwrap_or(false)
+}
 
-    for token in tokens {
-        if let TokenTree::Punct(punct) = &token {
-            match (punct.as_char(), punct.spacing()) {
-                (':', Spacing::Joint) => {
-                    separate_value = false;
-                },
-                (':', Spacing::Alone) => {
-                    if separate_value {
-                        map_tuples.push('(');
-                        map_tuples.push_str(&value);
-                        map_tuples.push(',');
+pub fn parse_map_macro(mac: &Macro) -> RsonDeResult<Vec<(Expr, Expr)>> {
+    let entries = mac.parse_body_with(Punctuated::<MapEntry, Token![,]>::parse_terminated)?;
+    Ok(entries.into_iter().map(|entry| (entry.key, entry.value)).collect())
+}
 
-                        value = String::new();
-                        continue;
-                    } else {
-                        separate_value = true;
-                    }
-                },
-                (',', Spacing::Alone) => {
-                    map_tuples.push_str(&value);
-                    map_tuples.push(')');
-                    map_tuples.push(',');
+struct MapEntry {
+    key: Expr,
+    value: Expr,
+}
 
-                    value = String::new();
-                    separate_value = true;
-                    continue;
-                },
-                _ => {},
-            }
-        }
-        value.push_str(&token.to_string());
+impl Parse for MapEntry {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let key = input.parse()?;
+        input.parse::<Token![:]>()?;
+        let value = input.parse()?;
+        Ok(Self { key, value })
     }
-
-    if value.is_empty() && map_tuples.ends_with("),") {
-        map_tuples.pop();
-    } else {
-        map_tuples.push_str(&value);
-        map_tuples.push(')');
-    }
-    map_tuples.push(')');
-
-    map_tuples
 }

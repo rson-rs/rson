@@ -1,9 +1,11 @@
 use std::collections::HashMap;
+use std::process::ExitCode;
 
 use rson_rs::old::de::from_str;
 use serde_derive::Deserialize;
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 struct Config {
     boolean: bool,
     float: f32,
@@ -13,6 +15,7 @@ struct Config {
 }
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 struct Nested {
     a: String,
     b: char,
@@ -36,15 +39,15 @@ const CONFIG: &str = "{
     tuple: (3, 7),
 }";
 
-fn main() {
-    let config: Config = match from_str(CONFIG) {
-        Ok(x) => x,
-        Err(e) => {
-            println!("Failed to load config: {}", e);
-
-            ::std::process::exit(1);
+fn main() -> ExitCode {
+    match from_str::<Config>(CONFIG) {
+        Ok(config) => {
+            println!("Config: {config:?}");
+            ExitCode::SUCCESS
         },
-    };
-
-    println!("Config: {config:?}");
+        Err(err) => {
+            println!("Failed to load config: {err}");
+            ExitCode::FAILURE
+        },
+    }
 }

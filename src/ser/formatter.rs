@@ -89,9 +89,19 @@ pub trait Formatter {
     where
         W: ?Sized + io::Write,
     {
-        let mut buffer = ryu::Buffer::new();
-        let s = buffer.format_finite(value);
-        writer.write_all(s.as_bytes())
+        if value.is_nan() {
+            writer.write_all(b"f32::NAN")
+        } else if value.is_infinite() {
+            writer.write_all(if value > 0.0 {
+                b"f32::INFINITY" as &[u8]
+            } else {
+                b"f32::NEG_INFINITY" as &[u8]
+            })
+        } else {
+            let mut buffer = ryu::Buffer::new();
+            let s = buffer.format_finite(value);
+            writer.write_all(s.as_bytes())
+        }
     }
 
     #[inline]
@@ -99,24 +109,34 @@ pub trait Formatter {
     where
         W: ?Sized + io::Write,
     {
-        let mut buffer = ryu::Buffer::new();
-        let s = buffer.format_finite(value);
-        writer.write_all(s.as_bytes())
+        if value.is_nan() {
+            writer.write_all(b"f64::NAN")
+        } else if value.is_infinite() {
+            writer.write_all(if value > 0.0 {
+                b"f64::INFINITY" as &[u8]
+            } else {
+                b"f64::NEG_INFINITY" as &[u8]
+            })
+        } else {
+            let mut buffer = ryu::Buffer::new();
+            let s = buffer.format_finite(value);
+            writer.write_all(s.as_bytes())
+        }
     }
 
-    fn begin_some<W>(&mut self, _writer: &mut W) -> io::Result<()>
+    fn begin_some<W>(&mut self, writer: &mut W, explicit: bool) -> io::Result<()>
     where
         W: ?Sized + io::Write,
     {
-        Ok(())
+        if explicit { writer.write_all(b"Some(") } else { Ok(()) }
     }
 
     #[inline]
-    fn end_some<W>(&mut self, _writer: &mut W) -> io::Result<()>
+    fn end_some<W>(&mut self, writer: &mut W, explicit: bool) -> io::Result<()>
     where
         W: ?Sized + io::Write,
     {
-        Ok(())
+        if explicit { writer.write_all(b")") } else { Ok(()) }
     }
 
     #[inline]
@@ -133,6 +153,14 @@ pub trait Formatter {
         W: ?Sized + io::Write,
     {
         writer.write_all(b")")
+    }
+
+    #[inline]
+    fn end_single_tuple_value<W>(&mut self, writer: &mut W) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        writer.write_all(b",")
     }
 
     #[inline]
@@ -208,11 +236,7 @@ pub trait Formatter {
     where
         W: ?Sized + io::Write,
     {
-        if first {
-            Ok(())
-        } else {
-            writer.write_all(b",")
-        }
+        if first { Ok(()) } else { writer.write_all(b",") }
     }
 
     #[inline]
@@ -252,11 +276,7 @@ pub trait Formatter {
     where
         W: ?Sized + io::Write,
     {
-        if first {
-            Ok(())
-        } else {
-            writer.write_all(b",")
-        }
+        if first { Ok(()) } else { writer.write_all(b",") }
     }
 
     #[inline]
@@ -367,11 +387,11 @@ impl<'a> Formatter for PrettyFormatter<'a> {
     }
 
     #[inline]
-    fn begin_some<W>(&mut self, writer: &mut W) -> io::Result<()>
+    fn begin_some<W>(&mut self, writer: &mut W, explicit: bool) -> io::Result<()>
     where
         W: ?Sized + io::Write,
     {
-        if self.explicit_some {
+        if explicit || self.explicit_some {
             writer.write_all(b"Some(")
         } else {
             Ok(())
@@ -379,11 +399,11 @@ impl<'a> Formatter for PrettyFormatter<'a> {
     }
 
     #[inline]
-    fn end_some<W>(&mut self, writer: &mut W) -> io::Result<()>
+    fn end_some<W>(&mut self, writer: &mut W, explicit: bool) -> io::Result<()>
     where
         W: ?Sized + io::Write,
     {
-        if self.explicit_some {
+        if explicit || self.explicit_some {
             writer.write_all(b")")
         } else {
             Ok(())
@@ -413,6 +433,18 @@ impl<'a> Formatter for PrettyFormatter<'a> {
         }
 
         writer.write_all(b")")
+    }
+
+    #[inline]
+    fn end_single_tuple_value<W>(&mut self, writer: &mut W) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        if self.use_trailing_comma {
+            Ok(())
+        } else {
+            writer.write_all(b",")
+        }
     }
 
     #[inline]

@@ -1,17 +1,20 @@
+use std::fmt::Display;
 use std::str::FromStr;
 
 use paste::paste;
 use serde::de::Visitor;
 use serde::{Deserialize, Deserializer};
-use syn::{Expr, ExprCall, ExprLit, ExprPath, ExprStruct, ExprTuple, ExprUnary, Ident, Lit, Member, Path, UnOp};
+use syn::{Expr, ExprCall, ExprLit, ExprPath, ExprStruct, ExprUnary, Ident, Lit, Member, Path, UnOp};
 
 use self::accessor::{RsonEnumAccessor, RsonFieldMapAccessor, RsonMapAccessor, RsonSeqAccessor};
 use self::error::{RsonDeError, RsonDeResult};
-use self::parser::{RsonParser, expected_func_call_args, is_expr_path_none, make_tuples_from_map_macro};
+use self::parser::{RsonParser, expected_func_call_args, is_expr_path_none, is_map_macro, parse_map_macro};
 
 pub mod accessor;
 pub mod error;
 pub mod parser;
+
+const MAX_STRUCT_REST_DEPTH: usize = 128;
 
 pub fn from_str<'de, T: Deserialize<'de>>(input: &str) -> RsonDeResult<T> {
     builder().from_str(input)?.deserialize()
@@ -44,8 +47,7 @@ impl RsonDeBuilder {
 
     pub fn deserialize<'de, T: Deserialize<'de>>(&self) -> RsonDeResult<T> {
         let deserializer = RsonDeserializer::new(&self.parser)?;
-        let value = Deserialize::deserialize(deserializer)?;
-        Ok(value)
+        Deserialize::deserialize(deserializer).map_err(|err| err.at(deserializer.current_expr))
     }
 
     pub fn deserialize_var<'de, T: Deserialize<'de>>(&self, var_name: impl AsRef<str>) -> RsonDeResult<T> {
@@ -56,8 +58,7 @@ impl RsonDeBuilder {
             .ok_or_else(|| RsonDeError::VarNotFound(var_name.to_string()))?;
 
         let deserializer = RsonDeserializer::new_with_expr(&self.parser, expr);
-        let value = Deserialize::deserialize(deserializer)?;
-        Ok(value)
+        Deserialize::deserialize(deserializer).map_err(|err| err.at(expr))
     }
 }
 
@@ -91,104 +92,152 @@ impl<'a> RsonDeserializer<'a> {
         Self::new_with_expr(self.parser, expr)
     }
 
-    pub fn resolve_expr(&self, expr: &'a Expr) -> RsonDeResult<&Expr> {
-        match expr {
-            Expr::Field(field) => self.parser.find_field_init_expr(&field.base, &field.member),
-            Expr::Path(path) => self.parser.find_var_init_expr(expr, &path.path),
-            _ => Ok(expr),
-        }
+    pub fn resolve_expr(&self, expr: &'a Expr) -> RsonDeResult<&'a Expr> {
+        self.parser.resolve_expr(expr)
     }
 
-    pub fn resolve_current_expr(&self) -> RsonDeResult<&Expr> {
+    pub fn resolve_current_expr(&self) -> RsonDeResult<&'a Expr> {
         self.resolve_expr(self.current_expr)
     }
 
-    pub fn resolve_struct_rest_fields(
+    pub fn resolve_struct_fields(
         &self,
-        mut fields: Vec<&str>,
-        rest: &'a Expr,
-    ) -> RsonDeResult<Vec<(&Ident, &Expr)>> {
-        let mut found_fields = Vec::new();
+        struct_expr: &'a ExprStruct,
+        expected_fields: Option<&[&str]>,
+    ) -> RsonDeResult<Vec<(&'a Ident, &'a Expr)>> {
+        let mut found_fields: Vec<_> = named_fields(struct_expr).collect();
+        let mut rest = struct_expr.rest.as_deref();
 
-        if fields.is_empty() {
-            return Ok(found_fields);
+        for _ in 0..MAX_STRUCT_REST_DEPTH {
+            let Some(rest_expr) = rest else {
+                return Ok(found_fields);
+            };
+
+            let is_found = |name: &str| found_fields.iter().any(|(ident, _)| *ident == name);
+            if expected_fields.is_some_and(|fields| fields.iter().all(|field| is_found(field))) {
+                return Ok(found_fields);
+            }
+
+            let expr = self.resolve_expr(rest_expr)?;
+            let Expr::Struct(rest_struct) = expr else {
+                return Err(mismatch("struct", expr));
+            };
+
+            for (ident, expr) in named_fields(rest_struct) {
+                if !found_fields.iter().any(|(found, _)| *found == ident)
+                    && expected_fields.is_none_or(|fields| fields.iter().any(|field| ident == field))
+                {
+                    found_fields.push((ident, expr));
+                }
+            }
+            rest = rest_struct.rest.as_deref();
         }
 
-        let expr = self.resolve_expr(rest)?;
-        match expr {
-            Expr::Struct(struct_expr) => {
-                for field in &struct_expr.fields {
-                    if let Member::Named(ident) = &field.member {
-                        let name = ident.to_string();
-
-                        if let Some(idx) = fields.iter().position(|field| field == &name) {
-                            found_fields.push((ident, &field.expr));
-                            fields.remove(idx);
-                        }
-                    }
-                }
-
-                if let Some(rest) = &struct_expr.rest {
-                    found_fields.extend(self.resolve_struct_rest_fields(fields, rest)?);
-                }
-
-                Ok(found_fields)
-            },
-            _ => Err(RsonDeError::Parse(format!(
-                "Unsupported rest expr for {rest:?}, resolved as {expr:?}"
-            ))),
-        }
+        Err(RsonDeError::parse("Too deep or recursive struct update", struct_expr))
     }
 }
 
-macro_rules! deserialize_int_method {
-    ($ty:ident) => {
-        paste! {
-            fn [<deserialize_ $ty>]<V>(self, visitor: V) -> Result<V::Value, Self::Error>
-            where
-                V: Visitor<'de>,
-            {
-                let expr = self.resolve_current_expr()?;
-                match expr {
-                    Expr::Lit(ExprLit {
-                        lit: Lit::Int(lit), ..
-                    }) => return visitor.[<visit_ $ty>](lit.base10_parse()?),
-                    Expr::Unary(ExprUnary {
-                        op: UnOp::Neg(_), expr, ..
-                    }) => {
-                        if let Expr::Lit(ExprLit {
-                            lit: Lit::Int(lit), ..
-                        }) = expr.as_ref()
-                        {
-                            return visitor.[<visit_ $ty>](-lit.base10_parse()?);
-                        }
-                    },
-                    _ => (),
-                }
-                Err(RsonDeError::Serde(format!(
-                    "Unsupported {} type for {expr:?}", stringify!($ty)
-                )))
-            }
-        }
-    };
+fn named_fields(struct_expr: &ExprStruct) -> impl Iterator<Item = (&Ident, &Expr)> {
+    struct_expr.fields.iter().filter_map(|field| match &field.member {
+        Member::Named(ident) => Some((ident, &field.expr)),
+        Member::Unnamed(_) => None,
+    })
 }
 
-macro_rules! deserialize_uint_method {
-    ($ty:ident) => {
+fn mismatch(expected: impl Into<String>, expr: &Expr) -> RsonDeError {
+    if let Expr::Path(ExprPath { path, .. }) = expr
+        && let Some(ident) = path.get_ident()
+        && ident != "None"
+    {
+        RsonDeError::unknown_var(ident)
+    } else {
+        RsonDeError::unexpected(expected, expr)
+    }
+}
+
+fn number_lit(expr: &Expr) -> Option<(bool, &Lit)> {
+    match expr {
+        Expr::Lit(ExprLit { lit, .. }) => Some((false, lit)),
+        Expr::Unary(ExprUnary {
+            op: UnOp::Neg(_), expr, ..
+        }) => match expr.as_ref() {
+            Expr::Lit(ExprLit { lit, .. }) => Some((true, lit)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn parse_number<T>(negative: bool, digits: &str, ty: &str, expr: &Expr) -> RsonDeResult<T>
+where
+    T: FromStr,
+    T::Err: Display,
+{
+    let result = if negative {
+        format!("-{digits}").parse()
+    } else {
+        digits.parse()
+    };
+    result.map_err(|err| RsonDeError::parse(format!("Invalid {ty} value: {err}"), expr))
+}
+
+fn parse_int<T>(expr: &Expr, ty: &str) -> RsonDeResult<T>
+where
+    T: FromStr,
+    T::Err: Display,
+{
+    match number_lit(expr) {
+        Some((negative, Lit::Int(lit))) => parse_number(negative, lit.base10_digits(), ty, expr),
+        _ => Err(mismatch(ty, expr)),
+    }
+}
+
+fn float_const<T: From<f32>>(expr: &Expr) -> Option<T> {
+    let Expr::Path(ExprPath { path, qself: None, .. }) = expr else {
+        return None;
+    };
+    if path.segments.len() != 2 || (path.segments[0].ident != "f32" && path.segments[0].ident != "f64") {
+        return None;
+    }
+
+    let name = &path.segments[1].ident;
+    let value = if name == "NAN" {
+        f32::NAN
+    } else if name == "INFINITY" {
+        f32::INFINITY
+    } else if name == "NEG_INFINITY" {
+        f32::NEG_INFINITY
+    } else {
+        return None;
+    };
+    Some(value.into())
+}
+
+fn parse_float<T>(expr: &Expr, ty: &str) -> RsonDeResult<T>
+where
+    T: FromStr + From<f32>,
+    T::Err: Display,
+{
+    if let Some(value) = float_const(expr) {
+        return Ok(value);
+    }
+
+    match number_lit(expr) {
+        Some((negative, Lit::Float(lit))) => parse_number(negative, lit.base10_digits(), ty, expr),
+        Some((negative, Lit::Int(lit))) => parse_number(negative, lit.base10_digits(), ty, expr),
+        _ => Err(mismatch(ty, expr)),
+    }
+}
+
+macro_rules! deserialize_number_method {
+    ($ty:ident, $parse:ident) => {
         paste! {
             fn [<deserialize_ $ty>]<V>(self, visitor: V) -> Result<V::Value, Self::Error>
             where
                 V: Visitor<'de>,
             {
                 let expr = self.resolve_current_expr()?;
-                match expr {
-                    Expr::Lit(ExprLit {
-                        lit: Lit::Int(lit), ..
-                    }) => visitor.[<visit_ $ty>](lit.base10_parse()?),
-                    _ => Err(RsonDeError::Serde(format!(
-                        "Unsupported {} type for {expr:?}", stringify!($ty)
-                    ))),
-                }
+                visitor.[<visit_ $ty>]($parse(expr, stringify!($ty))?)
             }
         }
     };
@@ -197,11 +246,70 @@ macro_rules! deserialize_uint_method {
 impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
     type Error = RsonDeError;
 
-    fn deserialize_any<V>(self, _visitor: V) -> Result<V::Value, Self::Error>
+    fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        todo!()
+        let expr = self.resolve_current_expr()?;
+
+        if let Some(value) = float_const(expr) {
+            return visitor.visit_f64(value);
+        }
+
+        match number_lit(expr) {
+            Some((false, Lit::Int(_))) => {
+                return match parse_int(expr, "u64") {
+                    Ok(value) => visitor.visit_u64(value),
+                    Err(_) => visitor.visit_u128(parse_int(expr, "u128")?),
+                };
+            },
+            Some((true, Lit::Int(_))) => {
+                return match parse_int(expr, "i64") {
+                    Ok(value) => visitor.visit_i64(value),
+                    Err(_) => visitor.visit_i128(parse_int(expr, "i128")?),
+                };
+            },
+            Some((_, Lit::Float(_))) => return visitor.visit_f64(parse_float(expr, "f64")?),
+            _ => (),
+        }
+
+        match expr {
+            Expr::Lit(ExprLit { lit, .. }) => match lit {
+                Lit::Bool(lit) => visitor.visit_bool(lit.value),
+                Lit::Str(lit) => visitor.visit_string(lit.value()),
+                Lit::ByteStr(lit) => visitor.visit_byte_buf(lit.value()),
+                Lit::Char(lit) => visitor.visit_char(lit.value()),
+                Lit::Byte(lit) => visitor.visit_u8(lit.value()),
+                _ => Err(RsonDeError::unexpected("value", expr)),
+            },
+            Expr::Array(array) => visitor.visit_seq(RsonSeqAccessor::new(self.parser, array.elems.iter())),
+            Expr::Tuple(tuple) if tuple.elems.is_empty() => visitor.visit_unit(),
+            Expr::Tuple(tuple) => visitor.visit_seq(RsonSeqAccessor::new(self.parser, tuple.elems.iter())),
+            Expr::Macro(r#macro) if is_map_macro(&r#macro.mac) => self.deserialize_map(visitor),
+            Expr::Struct(struct_expr) => {
+                let fields = self.resolve_struct_fields(struct_expr, None)?;
+                visitor.visit_map(RsonFieldMapAccessor::new(self.parser, fields))
+            },
+            Expr::Call(ExprCall { args, .. }) => {
+                if let Some(args) = expected_func_call_args(expr, "Some", 1) {
+                    visitor.visit_some(self.duplicate_for_expr(args[0]))
+                } else if args.len() == 1 {
+                    self.duplicate_for_expr(&args[0]).deserialize_any(visitor)
+                } else {
+                    visitor.visit_seq(RsonSeqAccessor::new(self.parser, args.iter()))
+                }
+            },
+            Expr::Path(ExprPath { path, .. }) => {
+                if is_expr_path_none(expr) {
+                    visitor.visit_none()
+                } else if let Some(segment) = path.segments.last() {
+                    visitor.visit_string(segment.ident.to_string())
+                } else {
+                    Err(RsonDeError::unexpected("value", expr))
+                }
+            },
+            _ => Err(RsonDeError::unexpected("value", expr)),
+        }
     }
 
     fn deserialize_bool<V>(self, visitor: V) -> Result<V::Value, Self::Error>
@@ -213,70 +321,24 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
             Expr::Lit(ExprLit {
                 lit: Lit::Bool(lit), ..
             }) => visitor.visit_bool(lit.value),
-            _ => Err(RsonDeError::Serde(format!("Unsupported bool type for {expr:?}"))),
+            _ => Err(mismatch("bool", expr)),
         }
     }
 
-    deserialize_int_method!(i8);
-    deserialize_int_method!(i16);
-    deserialize_int_method!(i32);
-    deserialize_int_method!(i64);
-    deserialize_int_method!(i128);
+    deserialize_number_method!(i8, parse_int);
+    deserialize_number_method!(i16, parse_int);
+    deserialize_number_method!(i32, parse_int);
+    deserialize_number_method!(i64, parse_int);
+    deserialize_number_method!(i128, parse_int);
 
-    deserialize_uint_method!(u8);
-    deserialize_uint_method!(u16);
-    deserialize_uint_method!(u32);
-    deserialize_uint_method!(u64);
-    deserialize_uint_method!(u128);
+    deserialize_number_method!(u8, parse_int);
+    deserialize_number_method!(u16, parse_int);
+    deserialize_number_method!(u32, parse_int);
+    deserialize_number_method!(u64, parse_int);
+    deserialize_number_method!(u128, parse_int);
 
-    fn deserialize_f32<V>(self, visitor: V) -> Result<V::Value, Self::Error>
-    where
-        V: Visitor<'de>,
-    {
-        let expr = self.resolve_current_expr()?;
-
-        match expr {
-            Expr::Lit(ExprLit {
-                lit: Lit::Float(lit), ..
-            }) => return visitor.visit_f32(lit.base10_parse()?),
-            Expr::Unary(ExprUnary {
-                op: UnOp::Neg(_), expr, ..
-            }) => {
-                if let Expr::Lit(ExprLit {
-                    lit: Lit::Float(lit), ..
-                }) = expr.as_ref()
-                {
-                    return visitor.visit_f32(-lit.base10_parse()?);
-                }
-            },
-            _ => (),
-        }
-        Err(RsonDeError::Serde(format!("Unsupported f32 type for {expr:?}")))
-    }
-
-    fn deserialize_f64<V>(self, visitor: V) -> Result<V::Value, Self::Error>
-    where
-        V: Visitor<'de>,
-    {
-        let expr = self.resolve_current_expr()?;
-        match expr {
-            Expr::Lit(ExprLit {
-                lit: Lit::Float(lit), ..
-            }) => return visitor.visit_f64(lit.base10_parse()?),
-            Expr::Unary(ExprUnary {
-                op: UnOp::Neg(_), expr, ..
-            }) => {
-                if let Expr::Lit(ExprLit {
-                    lit: Lit::Float(lit), ..
-                }) = expr.as_ref()
-                {
-                    return visitor.visit_f64(-lit.base10_parse()?);
-                }
-            },
-            _ => (),
-        }
-        Err(RsonDeError::Serde(format!("Unsupported f64 type for {expr:?}")))
-    }
+    deserialize_number_method!(f32, parse_float);
+    deserialize_number_method!(f64, parse_float);
 
     fn deserialize_char<V>(self, visitor: V) -> Result<V::Value, Self::Error>
     where
@@ -287,7 +349,7 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
             Expr::Lit(ExprLit {
                 lit: Lit::Char(lit), ..
             }) => visitor.visit_char(lit.value()),
-            _ => Err(RsonDeError::Serde(format!("Unsupported char type for {expr:?}"))),
+            _ => Err(mismatch("char", expr)),
         }
     }
 
@@ -298,7 +360,7 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
         let expr = self.resolve_current_expr()?;
         match expr {
             Expr::Lit(ExprLit { lit: Lit::Str(lit), .. }) => visitor.visit_str(&lit.value()),
-            _ => Err(RsonDeError::Serde(format!("Unsupported str type for {expr:?}"))),
+            _ => Err(mismatch("string", expr)),
         }
     }
 
@@ -309,15 +371,15 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
         let expr = self.resolve_current_expr()?;
         match expr {
             Expr::Lit(ExprLit { lit: Lit::Str(lit), .. }) => visitor.visit_string(lit.value()),
-            _ => Err(RsonDeError::Serde(format!("Unsupported String type for {expr:?}"))),
+            _ => Err(mismatch("string", expr)),
         }
     }
 
-    fn deserialize_bytes<V>(self, _visitor: V) -> Result<V::Value, Self::Error>
+    fn deserialize_bytes<V>(self, visitor: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        todo!()
+        self.deserialize_byte_buf(visitor)
     }
 
     fn deserialize_byte_buf<V>(self, visitor: V) -> Result<V::Value, Self::Error>
@@ -330,7 +392,7 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
                 lit: Lit::ByteStr(lit), ..
             }) => visitor.visit_byte_buf(lit.value()),
             Expr::Array(_) => self.deserialize_seq(visitor),
-            _ => Err(RsonDeError::Serde(format!("Unsupported byte buf type for {expr:?}"))),
+            _ => Err(mismatch("bytes", expr)),
         }
     }
 
@@ -356,9 +418,8 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
     {
         let expr = self.resolve_current_expr()?;
         match expr {
-            Expr::Tuple(ExprTuple { elems, .. }) if elems.is_empty() => visitor.visit_unit(),
-            Expr::Path(ExprPath { .. }) => visitor.visit_unit(),
-            _ => Err(RsonDeError::Serde(format!("Unsupported unit type for {expr:?}"))),
+            Expr::Tuple(tuple) if tuple.elems.is_empty() => visitor.visit_unit(),
+            _ => Err(mismatch("`()`", expr)),
         }
     }
 
@@ -371,7 +432,7 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
             Expr::Path(ExprPath { path, .. }) if path.get_ident().map(|ident| ident == name).unwrap_or(false) => {
                 visitor.visit_unit()
             },
-            _ => Err(RsonDeError::Serde(format!("Unsupported unit struct type for {expr:?}"))),
+            _ => Err(RsonDeError::unexpected(format!("unit struct `{name}`"), expr)),
         }
     }
 
@@ -385,9 +446,7 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
 
             visitor.visit_newtype_struct(deserializer)
         } else {
-            Err(RsonDeError::Serde(format!(
-                "Unsupported newtype struct type for {expr:?}"
-            )))
+            Err(mismatch(format!("newtype struct `{name}`"), expr))
         }
     }
 
@@ -398,19 +457,25 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
         let expr = self.resolve_current_expr()?;
         match expr {
             Expr::Array(array) => visitor.visit_seq(RsonSeqAccessor::new(self.parser, array.elems.iter())),
-            _ => Err(RsonDeError::Serde(format!("Unsupported sequence type for {expr:?}"))),
+            _ => Err(mismatch("array", expr)),
         }
     }
 
-    fn deserialize_tuple<V>(self, _len: usize, visitor: V) -> Result<V::Value, Self::Error>
+    fn deserialize_tuple<V>(self, len: usize, visitor: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
         let expr = self.resolve_current_expr()?;
-        match expr {
-            Expr::Tuple(tuple) => visitor.visit_seq(RsonSeqAccessor::new(self.parser, tuple.elems.iter())),
-            _ => Err(RsonDeError::Serde(format!("Unsupported tuple type for {expr:?}"))),
+        let elems = match expr {
+            Expr::Tuple(tuple) => &tuple.elems,
+            Expr::Array(array) => &array.elems,
+            _ => return Err(mismatch(format!("tuple of {len} elements"), expr)),
+        };
+
+        if elems.len() != len {
+            return Err(RsonDeError::unexpected(format!("tuple of {len} elements"), expr));
         }
+        visitor.visit_seq(RsonSeqAccessor::new(self.parser, elems.iter()))
     }
 
     fn deserialize_tuple_struct<V>(
@@ -426,10 +491,10 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
         let expr = self.resolve_current_expr()?;
         if let Some(args) = expected_func_call_args(expr, name, len) {
             visitor.visit_seq(RsonSeqAccessor::new(self.parser, args))
+        } else if name.is_empty() {
+            Err(mismatch(format!("tuple variant of {len} elements"), expr))
         } else {
-            Err(RsonDeError::Serde(format!(
-                "Unsupported tuple struct type for {expr:?}"
-            )))
+            Err(mismatch(format!("tuple struct `{name}` of {len} elements"), expr))
         }
     }
 
@@ -439,23 +504,19 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
     {
         let expr = self.resolve_current_expr()?;
         match expr {
-            Expr::Macro(r#macro)
-                if r#macro
-                    .mac
-                    .path
-                    .get_ident()
-                    .map(|ident| ident == "map")
-                    .unwrap_or(false) =>
-            {
-                let map_tuples = make_tuples_from_map_macro(r#macro.mac.tokens.clone());
-                let parser = RsonParser::from_str(&map_tuples)?;
-                let deserializer = RsonDeserializer::new(&parser)?;
+            Expr::Macro(r#macro) if is_map_macro(&r#macro.mac) => {
+                let entries = parse_map_macro(&r#macro.mac)?;
+                let entries = entries.iter().map(|(key, value)| (key, value));
 
-                deserializer.deserialize_map(visitor)
+                visitor.visit_map(RsonMapAccessor::new(self.parser, entries))
             },
-            Expr::Tuple(tuple) => visitor.visit_map(RsonMapAccessor::new(self.parser, tuple.elems.iter())),
-            Expr::Array(array) => visitor.visit_map(RsonMapAccessor::new(self.parser, array.elems.iter())),
-            _ => Err(RsonDeError::Serde(format!("Unsupported map type for {expr:?}"))),
+            Expr::Tuple(tuple) => visitor.visit_map(RsonMapAccessor::from_pairs(self.parser, tuple.elems.iter())?),
+            Expr::Array(array) => visitor.visit_map(RsonMapAccessor::from_pairs(self.parser, array.elems.iter())?),
+            Expr::Struct(struct_expr) => {
+                let fields = self.resolve_struct_fields(struct_expr, None)?;
+                visitor.visit_map(RsonFieldMapAccessor::new(self.parser, fields))
+            },
+            _ => Err(mismatch("map", expr)),
         }
     }
 
@@ -479,39 +540,14 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
                             .map(|ident| ident == name)
                             .unwrap_or(false)
                 {
-                    return Err(RsonDeError::Serde(format!("Wrong struct type name for {expr:?}")));
+                    return Err(RsonDeError::unexpected(format!("struct `{name}`"), expr));
                 }
 
-                let mut fields = fields.to_vec();
-                let mut found_fields: Vec<_> = struct_expr
-                    .fields
-                    .iter()
-                    .filter_map(|field| {
-                        if let Member::Named(ident) = &field.member {
-                            let name = ident.to_string();
-
-                            if let Some(idx) = fields.iter().position(|field| *field == name) {
-                                fields.remove(idx);
-                            }
-
-                            Some((ident, &field.expr))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-
-                if !fields.is_empty()
-                    && let Some(rest_expr) = struct_expr.rest.as_deref()
-                {
-                    let rest_fields = self.resolve_struct_rest_fields(fields, rest_expr)?;
-
-                    found_fields.extend(rest_fields);
-                }
-
+                let found_fields = self.resolve_struct_fields(struct_expr, Some(fields))?;
                 visitor.visit_map(RsonFieldMapAccessor::new(self.parser, found_fields))
             },
-            _ => Err(RsonDeError::Serde(format!("Unsupported struct type for {expr:?}"))),
+            _ if name.is_empty() => Err(mismatch("struct variant", expr)),
+            _ => Err(mismatch(format!("struct `{name}`"), expr)),
         }
     }
 
@@ -532,9 +568,7 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
             {
                 let enum_name = path.segments[path.segments.len() - 2].ident.to_string();
                 if enum_name != name {
-                    return Err(RsonDeError::Serde(format!(
-                        "Wrong enum type name for {expr:?}, expexted `{name}`"
-                    )));
+                    return Err(RsonDeError::unexpected(format!("enum `{name}`"), expr));
                 }
             }
 
@@ -554,7 +588,7 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
             },
             Expr::Struct(ExprStruct { path, .. }) => visit_enum(visitor, Some(path)),
             Expr::Lit(_) => visit_enum(visitor, None),
-            _ => Err(RsonDeError::Serde(format!("Unsupported enum type for {expr:?}"))),
+            _ => Err(RsonDeError::unexpected(format!("enum `{name}`"), expr)),
         }
     }
 
@@ -591,7 +625,7 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
             _ => None,
         };
 
-        maybe_result.unwrap_or_else(|| Err(RsonDeError::Serde(format!("Unsupported identifier type for {expr:?}"))))
+        maybe_result.unwrap_or_else(|| Err(RsonDeError::unexpected("identifier", expr)))
     }
 
     fn deserialize_ignored_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>

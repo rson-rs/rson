@@ -1,0 +1,17 @@
+use self::address::Address;
+
+enum UserRole {
+    Admin,
+    User,
+    Guest,
+}
+
+struct User {
+    id: i32,
+    name: string,
+    email: string,
+    is_active: bool = true,
+    scores: vec<i32>,
+    address: Address,
+    role: UserRole = UserRole::Guest,
+}
