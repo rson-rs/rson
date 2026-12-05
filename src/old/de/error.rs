@@ -54,10 +54,10 @@ pub enum ParseError {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match *self {
-            Error::IoError(ref s) => write!(f, "{}", s),
-            Error::Message(ref s) => write!(f, "{}", s),
-            Error::Parser(_, pos) => write!(f, "{}: {}", pos, self.to_string()),
+        match self {
+            Error::IoError(msg) => write!(f, "{msg}"),
+            Error::Message(msg) => write!(f, "{msg}"),
+            Error::Parser(err, pos) => write!(f, "{pos}: {err:?}"),
         }
     }
 }

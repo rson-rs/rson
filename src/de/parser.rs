@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::str::FromStr;
 
 use proc_macro2::{Spacing, TokenStream, TokenTree};
 use syn::parse::Parser;
@@ -12,12 +13,16 @@ pub struct RsonParser {
     pub return_expr: Option<Expr>,
 }
 
-impl RsonParser {
-    pub fn from_str(input: &str) -> RsonDeResult<Self> {
+impl FromStr for RsonParser {
+    type Err = RsonDeError;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
         let statements = syn::Block::parse_within.parse_str(input)?;
         Self::new(statements)
     }
+}
 
+impl RsonParser {
     pub fn new(mut statements: Vec<Stmt>) -> RsonDeResult<Self> {
         let mut return_expr = None;
 
@@ -32,13 +37,10 @@ impl RsonParser {
         let mut vars = HashMap::new();
 
         for stmt in statements {
-            match stmt {
-                Stmt::Local(local) => {
-                    if let (Pat::Ident(ident), Some(init)) = (local.pat, local.init) {
-                        vars.insert(ident.ident.to_string(), init.expr);
-                    }
-                },
-                _ => (),
+            if let Stmt::Local(local) = stmt
+                && let (Pat::Ident(ident), Some(init)) = (local.pat, local.init)
+            {
+                vars.insert(ident.ident.to_string(), init.expr);
             }
         }
 
@@ -72,7 +74,7 @@ impl RsonParser {
             _ => {
                 return Err(RsonDeError::Parse(format!(
                     "Invalid base expr {base:?} for member {member:?}"
-                )))
+                )));
             },
         };
 
@@ -175,28 +177,26 @@ pub struct FindInitState {
 
 pub fn is_expr_path_none(expr: &Expr) -> bool {
     if let Expr::Path(ExprPath { path, .. }) = expr {
-        path.get_ident()
-            .map(|ident| ident.to_string() == "None")
-            .unwrap_or(false)
+        path.get_ident().map(|ident| ident == "None").unwrap_or(false)
     } else {
         false
     }
 }
 
 pub fn expected_func_call_args(expr: &Expr, name: impl AsRef<str>, args_count: usize) -> Option<Vec<&Expr>> {
-    if let Expr::Call(ExprCall { func, args, .. }) = expr {
-        if let Expr::Path(ExprPath { path, .. }) = func.as_ref() {
-            let name = name.as_ref();
+    if let Expr::Call(ExprCall { func, args, .. }) = expr
+        && let Expr::Path(ExprPath { path, .. }) = func.as_ref()
+    {
+        let name = name.as_ref();
 
-            if (name == "" // Allow for enum tuple struct variant
+        if (name.is_empty() // Allow for enum tuple struct variant
                 || path
                     .get_ident()
-                    .map(|ident| ident.to_string() == name)
+                    .map(|ident| ident == name)
                     .unwrap_or(false))
-                && args.len() == args_count
-            {
-                return Some(args.iter().collect());
-            }
+            && args.len() == args_count
+        {
+            return Some(args.iter().collect());
         }
     }
     None

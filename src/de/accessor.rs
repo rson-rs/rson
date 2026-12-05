@@ -2,9 +2,9 @@ use serde::de::{DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess
 use serde::{Deserialize, Deserializer};
 use syn::{Expr, ExprCall, ExprPath, Ident};
 
+use super::RsonDeserializer;
 use super::error::{RsonDeError, RsonDeResult};
 use super::parser::RsonParser;
-use super::RsonDeserializer;
 
 pub struct RsonSeqAccessor<'a> {
     parser: &'a RsonParser,
@@ -30,7 +30,7 @@ impl<'a, 'de> SeqAccess<'de> for RsonSeqAccessor<'a> {
         T: DeserializeSeed<'de>,
     {
         if let Some(elem) = self.elems.get(self.index) {
-            let expr = check_and_resolve_expr(&self.parser, elem)?
+            let expr = check_and_resolve_expr(self.parser, elem)?
                 .ok_or_else(|| RsonDeError::Serde(format!("Unsupported sequence type for {elem:?}")))?;
 
             let deserializer = RsonDeserializer::new_with_expr(self.parser, expr);
@@ -66,15 +66,15 @@ impl<'a, 'de> MapAccess<'de> for RsonMapAccessor<'a> {
         K: DeserializeSeed<'de>,
     {
         if let Some(elem) = self.elems.get(self.index) {
-            if let Expr::Tuple(tuple) = elem {
-                if tuple.elems.len() == 2 {
-                    let key_expr = &tuple.elems[0];
-                    let key_expr = check_and_resolve_expr(&self.parser, key_expr)?
-                        .ok_or_else(|| RsonDeError::Serde(format!("Unsupported map key type for {key_expr:?}")))?;
+            if let Expr::Tuple(tuple) = elem
+                && tuple.elems.len() == 2
+            {
+                let key_expr = &tuple.elems[0];
+                let key_expr = check_and_resolve_expr(self.parser, key_expr)?
+                    .ok_or_else(|| RsonDeError::Serde(format!("Unsupported map key type for {key_expr:?}")))?;
 
-                    let deserializer = RsonDeserializer::new_with_expr(self.parser, key_expr);
-                    return Ok(Some(seed.deserialize(deserializer)?));
-                }
+                let deserializer = RsonDeserializer::new_with_expr(self.parser, key_expr);
+                return Ok(Some(seed.deserialize(deserializer)?));
             }
 
             Err(RsonDeError::Serde(format!("Unsupported map type for {elem:?}")))
@@ -90,7 +90,7 @@ impl<'a, 'de> MapAccess<'de> for RsonMapAccessor<'a> {
         let elem = &self.elems[self.index];
         if let Expr::Tuple(tuple) = elem {
             let val_expr = &tuple.elems[1];
-            let val_expr = check_and_resolve_expr(&self.parser, val_expr)?
+            let val_expr = check_and_resolve_expr(self.parser, val_expr)?
                 .ok_or_else(|| RsonDeError::Serde(format!("Unsupported map val type for {val_expr:?}")))?;
 
             let deserializer = RsonDeserializer::new_with_expr(self.parser, val_expr);
@@ -144,13 +144,13 @@ impl<'a, 'de> MapAccess<'de> for RsonFieldMapAccessor<'a> {
         V: DeserializeSeed<'de>,
     {
         let (_, val_expr) = &self.elems[self.index];
-        let val_expr = check_and_resolve_expr(&self.parser, val_expr)?
+        let val_expr = check_and_resolve_expr(self.parser, val_expr)?
             .ok_or_else(|| RsonDeError::Serde(format!("Unsupported field map val type for {val_expr:?}")))?;
 
         let deserializer = RsonDeserializer::new_with_expr(self.parser, val_expr);
         self.index += 1;
 
-        Ok(seed.deserialize(deserializer)?)
+        seed.deserialize(deserializer)
     }
 }
 

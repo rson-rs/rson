@@ -1,6 +1,7 @@
 use std::fmt::{Display, Formatter, Result as FmtResult};
+use std::iter;
 use std::ops::Neg;
-use std::str::{from_utf8, from_utf8_unchecked, FromStr};
+use std::str::{FromStr, from_utf8, from_utf8_unchecked};
 
 use super::de::{Error, ParseError, Result};
 
@@ -62,7 +63,7 @@ impl<'a> Bytes<'a> {
     }
 
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes
+        self.bytes
     }
 
     pub fn char(&mut self) -> Result<char> {
@@ -206,11 +207,11 @@ impl<'a> Bytes<'a> {
     }
 
     pub fn peek(&self) -> Option<u8> {
-        self.bytes.get(0).map(|b| *b)
+        self.bytes.first().copied()
     }
 
     pub fn peek_or_eof(&self) -> Result<u8> {
-        self.bytes.get(0).map(|b| *b).ok_or(self.error(ParseError::Eof))
+        self.bytes.first().copied().ok_or(self.error(ParseError::Eof))
     }
 
     pub fn signed_integer<T>(&mut self) -> Result<T>
@@ -232,7 +233,7 @@ impl<'a> Bytes<'a> {
         }
     }
 
-    pub fn string(&mut self) -> Result<ParsedStr> {
+    pub fn string(&mut self) -> Result<ParsedStr<'_>> {
         if self.consume("\"") {
             self.escaped_string()
         } else if self.consume("r") {
@@ -242,7 +243,7 @@ impl<'a> Bytes<'a> {
         }
     }
 
-    fn escaped_string(&mut self) -> Result<ParsedStr> {
+    fn escaped_string(&mut self) -> Result<ParsedStr<'_>> {
         let (i, end_or_escape) = (0..)
             .flat_map(|i| self.bytes.get(i))
             .enumerate()
@@ -286,7 +287,7 @@ impl<'a> Bytes<'a> {
         }
     }
 
-    fn raw_string(&mut self) -> Result<ParsedStr> {
+    fn raw_string(&mut self) -> Result<ParsedStr<'_>> {
         let num_hashes = self.bytes.iter().take_while(|&&b| b == b'#').count();
         let hashes = &self.bytes[..num_hashes];
         let _ = self.advance(num_hashes);
@@ -295,7 +296,7 @@ impl<'a> Bytes<'a> {
             return self.err(ParseError::ExpectedString);
         }
 
-        let ending = [&[b'"'], hashes].concat();
+        let ending = [b"\"", hashes].concat();
         let i = self
             .bytes
             .windows(num_hashes + 1)
@@ -356,8 +357,6 @@ impl<'a> Bytes<'a> {
     }
 
     fn parse_str_escape(&mut self, store: &mut Vec<u8>) -> Result<()> {
-        use std::iter::repeat;
-
         match self.eat_byte()? {
             b'"' => store.push(b'"'),
             b'\\' => store.push(b'\\'),
@@ -383,13 +382,13 @@ impl<'a> Bytes<'a> {
 
                         let n2 = self.decode_hex_escape()?;
 
-                        if n2 < 0xDC00 || n2 > 0xDFFF {
+                        if !(0xDC00..=0xDFFF).contains(&n2) {
                             return self.err(ParseError::InvalidEscape);
                         }
 
                         let n = (((n1 - 0xD800) as u32) << 10 | (n2 - 0xDC00) as u32) + 0x1_0000;
 
-                        match ::std::char::from_u32(n as u32) {
+                        match ::std::char::from_u32(n) {
                             Some(c) => c,
                             None => {
                                 return self.err(ParseError::InvalidEscape);
@@ -406,7 +405,7 @@ impl<'a> Bytes<'a> {
                 };
 
                 let char_start = store.len();
-                store.extend(repeat(0).take(c.len_utf8()));
+                store.extend(iter::repeat_n(0, c.len_utf8()));
                 c.encode_utf8(&mut store[char_start..]);
             },
             _ => {

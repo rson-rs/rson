@@ -1,3 +1,5 @@
+use std::str::FromStr;
+
 use paste::paste;
 use serde::de::Visitor;
 use serde::{Deserialize, Deserializer};
@@ -5,7 +7,7 @@ use syn::{Expr, ExprCall, ExprLit, ExprPath, ExprStruct, ExprTuple, ExprUnary, I
 
 use self::accessor::{RsonEnumAccessor, RsonFieldMapAccessor, RsonMapAccessor, RsonSeqAccessor};
 use self::error::{RsonDeError, RsonDeResult};
-use self::parser::{expected_func_call_args, is_expr_path_none, make_tuples_from_map_macro, RsonParser};
+use self::parser::{RsonParser, expected_func_call_args, is_expr_path_none, make_tuples_from_map_macro};
 
 pub mod accessor;
 pub mod error;
@@ -311,7 +313,7 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
         }
     }
 
-    fn deserialize_bytes<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    fn deserialize_bytes<V>(self, _visitor: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
@@ -366,9 +368,7 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
     {
         let expr = self.resolve_current_expr()?;
         match expr {
-            Expr::Path(ExprPath { path, .. })
-                if path.get_ident().map(|ident| ident.to_string() == name).unwrap_or(false) =>
-            {
+            Expr::Path(ExprPath { path, .. }) if path.get_ident().map(|ident| ident == name).unwrap_or(false) => {
                 visitor.visit_unit()
             },
             _ => Err(RsonDeError::Serde(format!("Unsupported unit struct type for {expr:?}"))),
@@ -444,7 +444,7 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
                     .mac
                     .path
                     .get_ident()
-                    .map(|ident| ident.to_string() == "map")
+                    .map(|ident| ident == "map")
                     .unwrap_or(false) =>
             {
                 let map_tuples = make_tuples_from_map_macro(r#macro.mac.tokens.clone());
@@ -472,11 +472,11 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
         let expr = self.resolve_current_expr()?;
         match expr {
             Expr::Struct(struct_expr) => {
-                if name != "" // No checking name for enum struct variant
+                if !name.is_empty() // No checking name for enum struct variant
                         && !struct_expr
                             .path
                             .get_ident()
-                            .map(|ident| ident.to_string() == name)
+                            .map(|ident| ident == name)
                             .unwrap_or(false)
                 {
                     return Err(RsonDeError::Serde(format!("Wrong struct type name for {expr:?}")));
@@ -490,7 +490,7 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
                         if let Member::Named(ident) = &field.member {
                             let name = ident.to_string();
 
-                            if let Some(idx) = fields.iter().position(|field| *field == &name) {
+                            if let Some(idx) = fields.iter().position(|field| *field == name) {
                                 fields.remove(idx);
                             }
 
@@ -501,12 +501,12 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
                     })
                     .collect();
 
-                if !fields.is_empty() {
-                    if let Some(rest_expr) = struct_expr.rest.as_deref() {
-                        let rest_fields = self.resolve_struct_rest_fields(fields, rest_expr)?;
+                if !fields.is_empty()
+                    && let Some(rest_expr) = struct_expr.rest.as_deref()
+                {
+                    let rest_fields = self.resolve_struct_rest_fields(fields, rest_expr)?;
 
-                        found_fields.extend(rest_fields);
-                    }
+                    found_fields.extend(rest_fields);
                 }
 
                 visitor.visit_map(RsonFieldMapAccessor::new(self.parser, found_fields))
@@ -527,18 +527,18 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
         let expr = self.resolve_current_expr()?;
 
         let visit_enum = |visitor: V, path: Option<&Path>| {
-            if let Some(path) = path {
-                if path.segments.len() > 1 {
-                    let enum_name = path.segments[path.segments.len() - 2].ident.to_string();
-                    if enum_name != name {
-                        return Err(RsonDeError::Serde(format!(
-                            "Wrong enum type name for {expr:?}, expexted `{name}`"
-                        )));
-                    }
+            if let Some(path) = path
+                && path.segments.len() > 1
+            {
+                let enum_name = path.segments[path.segments.len() - 2].ident.to_string();
+                if enum_name != name {
+                    return Err(RsonDeError::Serde(format!(
+                        "Wrong enum type name for {expr:?}, expexted `{name}`"
+                    )));
                 }
             }
 
-            let deserializer = self.duplicate_for_expr(&expr);
+            let deserializer = self.duplicate_for_expr(expr);
             visitor.visit_enum(RsonEnumAccessor::new(deserializer))
         };
 
@@ -563,7 +563,7 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
         V: Visitor<'de>,
     {
         let visit_path = |visitor: V, path: &Path| {
-            if path.segments.len() > 0 {
+            if !path.segments.is_empty() {
                 let name = path.segments[path.segments.len() - 1].ident.to_string();
                 Some(visitor.visit_str(name.as_str()))
             } else {

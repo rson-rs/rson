@@ -256,7 +256,7 @@ where
     }
 
     fn serialize_i64(self, value: i64) -> Result<Self::Ok, Self::Error> {
-        self.formatter.write_int(&mut self.writer, i64::from(value))?;
+        self.formatter.write_int(&mut self.writer, value)?;
         Ok(())
     }
 
@@ -281,7 +281,7 @@ where
     }
 
     fn serialize_u64(self, value: u64) -> Result<Self::Ok, Self::Error> {
-        self.formatter.write_uint(&mut self.writer, u64::from(value))?;
+        self.formatter.write_uint(&mut self.writer, value)?;
         Ok(())
     }
 
@@ -497,10 +497,10 @@ where
 
     fn locate_end_map_pair(&mut self) {
         if self.current_element_index > 0 {
-            if let Some(last) = self.ser.current_location.last() {
-                if last == ":" {
-                    self.ser.current_location.pop();
-                }
+            if let Some(last) = self.ser.current_location.last()
+                && last == ":"
+            {
+                self.ser.current_location.pop();
             }
             self.ser.current_location.pop();
         }

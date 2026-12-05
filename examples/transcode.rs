@@ -1,3 +1,5 @@
+use std::str::FromStr;
+
 use rson_rs::old::value::Value;
 use serde::ser::Serialize;
 

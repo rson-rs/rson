@@ -34,6 +34,7 @@ impl Hash for Number {
     }
 }
 
+#[allow(clippy::derive_ord_xor_partial_ord)]
 impl Ord for Number {
     fn cmp(&self, other: &Self) -> Ordering {
         self.partial_cmp(other).expect("Bug: Contract violation")

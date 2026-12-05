@@ -1,10 +1,10 @@
 use std::borrow::Cow;
 use std::{io, str};
 
+use serde::Deserializer as SerdeDeserializer;
 use serde::de::{
     Deserialize, DeserializeOwned, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor,
 };
-use serde::Deserializer as SerdeDeserializer;
 
 /// Deserialization module.
 pub use self::error::{Error, ParseError, Result};
@@ -26,6 +26,7 @@ pub struct Deserializer<'de> {
 }
 
 impl<'de> Deserializer<'de> {
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(input: &'de str) -> Self {
         Deserializer {
             bytes: Bytes::new(input.as_bytes()),
@@ -38,8 +39,8 @@ impl<'de> Deserializer<'de> {
         }
     }
 
-    pub fn remainder(&self) -> Cow<str> {
-        String::from_utf8_lossy(&self.bytes.bytes())
+    pub fn remainder(&self) -> Cow<'_, str> {
+        String::from_utf8_lossy(self.bytes.bytes())
     }
 
     /// Check if the remaining bytes are whitespace only,
@@ -82,7 +83,7 @@ where
     Ok(t)
 }
 
-impl<'de, 'a> SerdeDeserializer<'de> for &'a mut Deserializer<'de> {
+impl<'de> SerdeDeserializer<'de> for &mut Deserializer<'de> {
     type Error = Error;
 
     fn deserialize_any<V>(self, visitor: V) -> Result<V::Value>
@@ -306,12 +307,12 @@ impl<'de, 'a> SerdeDeserializer<'de> for &'a mut Deserializer<'de> {
         }
     }
 
-    fn deserialize_seq<V>(mut self, visitor: V) -> Result<V::Value>
+    fn deserialize_seq<V>(self, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
     {
         if self.bytes.consume("[") {
-            let value = visitor.visit_seq(CommaSeparated::new(b']', &mut self, 0))?;
+            let value = visitor.visit_seq(CommaSeparated::new(b']', self, 0))?;
             self.bytes.comma();
 
             if self.bytes.consume("]") {
@@ -330,12 +331,12 @@ impl<'de, 'a> SerdeDeserializer<'de> for &'a mut Deserializer<'de> {
     // As indicated by the length parameter, the `Deserialize` implementation
     // for a tuple in the Serde data model is required to know the length of the
     // tuple before even looking at the input data.
-    fn deserialize_tuple<V>(mut self, _len: usize, visitor: V) -> Result<V::Value>
+    fn deserialize_tuple<V>(self, _len: usize, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
     {
         if self.bytes.consume("(") {
-            let value = visitor.visit_seq(CommaSeparated::new(b')', &mut self, 0))?;
+            let value = visitor.visit_seq(CommaSeparated::new(b')', self, 0))?;
             self.bytes.comma();
 
             if self.bytes.consume(")") {
@@ -356,12 +357,12 @@ impl<'de, 'a> SerdeDeserializer<'de> for &'a mut Deserializer<'de> {
         self.deserialize_tuple(len, visitor)
     }
 
-    fn deserialize_map<V>(mut self, visitor: V) -> Result<V::Value>
+    fn deserialize_map<V>(self, visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
     {
         if self.bytes.consume("{") {
-            let value = visitor.visit_map(CommaSeparated::new(b'}', &mut self, 0))?;
+            let value = visitor.visit_map(CommaSeparated::new(b'}', self, 0))?;
             self.bytes.comma();
 
             if self.bytes.consume("}") {
@@ -374,12 +375,7 @@ impl<'de, 'a> SerdeDeserializer<'de> for &'a mut Deserializer<'de> {
         }
     }
 
-    fn deserialize_struct<V>(
-        mut self,
-        name: &'static str,
-        _fields: &'static [&'static str],
-        visitor: V,
-    ) -> Result<V::Value>
+    fn deserialize_struct<V>(self, name: &'static str, _fields: &'static [&'static str], visitor: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
     {
@@ -388,7 +384,7 @@ impl<'de, 'a> SerdeDeserializer<'de> for &'a mut Deserializer<'de> {
         self.bytes.skip_ws();
 
         if self.bytes.consume("{") {
-            let value = visitor.visit_map(CommaSeparated::new(b'}', &mut self, Flags::IS_STRUCT))?;
+            let value = visitor.visit_map(CommaSeparated::new(b'}', self, Flags::IS_STRUCT))?;
             self.bytes.comma();
 
             if self.bytes.consume("}") {

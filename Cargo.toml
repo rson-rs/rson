@@ -2,18 +2,17 @@
 name = "rson_rs"
 version = "0.2.1"
 resolver = "2"
-edition = "2021"
-license = "MIT"
+edition = "2024"
+license = "MIT OR Apache-2.0"
 keywords = ["parser", "serde", "serialization", "deserialization"]
 authors = [
-	"Aleksandr Meshcheriakov <freecoder.xx@gmail.com>",
+	"Aleksandr Meshcheryakov <freecoder.xx@gmail.com>",
 ]
 description = "Rust Object Notation"
 categories = ["encoding"]
-homepage = "https://github.com/rson-rs/rson"
 repository = "https://github.com/rson-rs/rson"
 documentation = "https://docs.rs/rson_rs/"
-exclude = ["bors.toml", ".travis.yml"]
+exclude = [".github"]
 
 [dependencies]
 serde = "1"

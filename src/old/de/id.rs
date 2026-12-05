@@ -12,7 +12,7 @@ impl<'a, 'b: 'a> IdDeserializer<'a, 'b> {
     }
 }
 
-impl<'a, 'b: 'a, 'c> de::Deserializer<'b> for &'c mut IdDeserializer<'a, 'b> {
+impl<'a, 'b: 'a> de::Deserializer<'b> for &mut IdDeserializer<'a, 'b> {
     type Error = Error;
 
     fn deserialize_identifier<V>(self, visitor: V) -> Result<V::Value>

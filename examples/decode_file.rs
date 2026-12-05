@@ -31,5 +31,5 @@ fn main() {
         },
     };
 
-    println!("Config: {:?}", &config);
+    println!("Config: {config:?}");
 }

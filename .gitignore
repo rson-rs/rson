@@ -2,6 +2,4 @@
 /target/
 /Cargo.lock
 
-#IDE files
-*.iml
-.idea
+/tmp

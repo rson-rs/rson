@@ -1,7 +1,0 @@
-status = [
-  "continuous-integration/travis-ci/push",
-]
-
-block_labels = [
-    "working",
-]

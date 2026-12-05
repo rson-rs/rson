@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::str::FromStr;
 
 use serde::de::{Error, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -7,10 +8,11 @@ use serde::{Deserialize, Deserializer};
 use super::super::de;
 use super::super::value::{Number, Value};
 
-impl Value {
-    /// Creates a value from a string reference.
-    pub fn from_str(s: &str) -> de::Result<Self> {
-        Self::deserialize(&mut super::Deserializer::from_str(s))
+impl FromStr for Value {
+    type Err = de::Error;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        Self::deserialize(&mut super::Deserializer::from_str(input))
     }
 }
 
