@@ -50,7 +50,11 @@ impl RsonParser {
                     init: Some(init),
                     ..
                 }) if init.diverge.is_none() => {
-                    vars.insert(pat.ident.to_string(), init.expr);
+                    let name = pat.ident.to_string();
+                    if vars.contains_key(&name) {
+                        return Err(RsonDeError::duplicate_var(&pat.ident));
+                    }
+                    vars.insert(name, init.expr);
                 },
                 stmt => return Err(RsonDeError::unsupported_stmt(&stmt)),
             }

@@ -52,6 +52,9 @@ pub enum RsonDeError {
     #[error("{position}: Unknown variable `{name}`")]
     UnknownVar { name: String, position: Position },
 
+    #[error("{position}: Variable `{name}` is already defined")]
+    DuplicateVar { name: String, position: Position },
+
     #[error("{position}: Unsupported statement `{stmt}`")]
     UnsupportedStmt { stmt: String, position: Position },
 
@@ -75,6 +78,13 @@ pub enum RsonDeError {
 impl RsonDeError {
     pub fn unknown_var(ident: &Ident) -> Self {
         Self::UnknownVar {
+            name: ident.to_string(),
+            position: Position::of(ident),
+        }
+    }
+
+    pub fn duplicate_var(ident: &Ident) -> Self {
+        Self::DuplicateVar {
             name: ident.to_string(),
             position: Position::of(ident),
         }
@@ -113,6 +123,7 @@ impl RsonDeError {
         match self {
             Self::NoStatements | Self::ReturnExprNotFound | Self::VarNotFound(_) => None,
             Self::UnknownVar { position, .. }
+            | Self::DuplicateVar { position, .. }
             | Self::UnsupportedStmt { position, .. }
             | Self::UnexpectedExpr { position, .. }
             | Self::Parse { position, .. } => Some(*position),

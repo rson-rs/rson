@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::process::ExitCode;
 
-use rson_rs::old::de::from_str;
+use rson_rs::from_str;
 use serde_derive::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -21,10 +21,10 @@ struct Nested {
     b: char,
 }
 
-const CONFIG: &str = "{
+const CONFIG: &str = "Config {
     boolean: true,
     float: 8.2,
-    map: {
+    map: map! {
         1: '1',
         2: '4',
         3: '9',

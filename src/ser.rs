@@ -204,6 +204,16 @@ impl<W: io::Write, F: Formatter> RsonSerializer<W, F> {
         Ok(())
     }
 
+    fn serialize_newtype_value<T: ?Sized + Serialize>(&mut self, value: &T) -> RsonSerResult<()> {
+        self.formatter.begin_tuple(&mut self.writer)?;
+        self.current_location.push("0".to_string());
+        let result = self.serialize(value);
+        self.current_location.pop();
+        result?;
+        self.formatter.end_tuple(&mut self.writer)?;
+        Ok(())
+    }
+
     #[inline]
     pub fn get_struct_fields_to_skip(&self) -> (Vec<String>, Option<String>) {
         let mut location = self.current_location.clone();
@@ -360,10 +370,7 @@ where
         T: ?Sized + serde::Serialize,
     {
         self.serialize_name(name)?;
-        self.formatter.begin_tuple(&mut self.writer)?;
-        value.serialize(&mut *self)?;
-        self.formatter.end_tuple(&mut self.writer)?;
-        Ok(())
+        self.serialize_newtype_value(value)
     }
 
     fn serialize_newtype_variant<T>(
@@ -377,10 +384,7 @@ where
         T: ?Sized + serde::Serialize,
     {
         self.serialize_unit_variant(name, variant_index, variant)?;
-        self.formatter.begin_tuple(&mut self.writer)?;
-        value.serialize(&mut *self)?;
-        self.formatter.end_tuple(&mut self.writer)?;
-        Ok(())
+        self.serialize_newtype_value(value)
     }
 
     fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {

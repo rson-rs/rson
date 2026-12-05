@@ -1,8 +1,8 @@
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs;
 use std::process::ExitCode;
 
-use rson_rs::old::de::from_reader;
+use rson_rs::from_str;
 use serde_derive::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -24,9 +24,9 @@ struct Nested {
 
 fn main() -> ExitCode {
     let input_path = format!("{}/examples/example.rson", env!("CARGO_MANIFEST_DIR"));
-    let file = File::open(&input_path).expect("Failed opening file");
+    let input = fs::read_to_string(&input_path).expect("Failed reading file");
 
-    match from_reader::<_, Config>(file) {
+    match from_str::<Config>(&input) {
         Ok(config) => {
             println!("Config: {config:?}");
             ExitCode::SUCCESS

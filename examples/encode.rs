@@ -1,7 +1,7 @@
 use std::collections::HashMap;
-use std::fs::File;
+use std::io;
 
-use rson_rs::old::ser::pretty::to_string;
+use rson_rs::ser;
 use serde_derive::Serialize;
 
 #[derive(Serialize)]
@@ -19,12 +19,7 @@ struct Nested {
 }
 
 fn main() {
-    use std::io::Write;
-    use std::iter::FromIterator;
-
-    let mut file = File::create("config.rson").expect("Failed to create file");
-
-    let out = to_string(&Config {
+    let config = Config {
         boolean: false,
         float: 2.18,
         map: HashMap::from_iter(vec![(0, '1'), (1, '2'), (3, '5'), (8, '1')]),
@@ -32,8 +27,10 @@ fn main() {
             a: "Hello from \"RSON\"".to_string(),
             b: 'b',
         },
-    })
-    .expect("Serialization failed");
+    };
 
-    file.write_all(out.as_bytes()).expect("Failed to write data to file");
+    ser::pretty()
+        .to_writer(io::stdout(), &config)
+        .expect("Serialization failed");
+    println!();
 }

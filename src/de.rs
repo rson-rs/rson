@@ -587,7 +587,10 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
                 visit_enum(visitor, path)
             },
             Expr::Struct(ExprStruct { path, .. }) => visit_enum(visitor, Some(path)),
-            Expr::Lit(_) => visit_enum(visitor, None),
+            Expr::Lit(ExprLit {
+                lit: Lit::Str(_) | Lit::ByteStr(_) | Lit::Int(_),
+                ..
+            }) => visit_enum(visitor, None),
             _ => Err(RsonDeError::unexpected(format!("enum `{name}`"), expr)),
         }
     }

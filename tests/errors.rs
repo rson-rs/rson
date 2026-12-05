@@ -103,6 +103,18 @@ fn unknown_variable() {
 }
 
 #[test]
+fn duplicate_variable() {
+    let err = error::<u8>("let a = 1;\nlet b = a;\nlet a = 2;\nb");
+    assert!(
+        matches!(&err, RsonDeError::DuplicateVar { name, .. } if name == "a"),
+        "{err:?}"
+    );
+    assert_eq!(err.to_string(), "3:5: Variable `a` is already defined");
+
+    assert_eq!(de::from_str::<u8>("let b = a;\nlet a = 1;\nb").unwrap(), 1);
+}
+
+#[test]
 fn unknown_field() {
     assert_eq!(
         message::<i32>("let p = Point { x: 1, y: 2 };\np.z"),

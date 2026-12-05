@@ -1,33 +1,31 @@
-use std::str::FromStr;
-
-use rson_rs::old::value::Value;
-use serde::ser::Serialize;
-
 fn main() {
     let data = r#"
-        Scene { // class name is optional
-            materials: { // this is a map
-                "metal": {
+        let metal = "metal";
+        let plastic = "plastic";
+
+        Scene {
+            materials: map!{ // this is a map
+                metal: Material {
                     reflectivity: 1.0,
                 },
-                "plastic": {
+                plastic: Material {
                     reflectivity: 0.5,
                 },
             },
             entities: [ // this is an array
-                {
+                Entity {
                     name: "hero",
-                    material: "metal",
+                    material: metal,
                 },
-                {
+                Entity {
                     name: "monster",
-                    material: "plastic",
+                    material: plastic,
                 },
             ],
         }
         "#;
 
-    let value = Value::from_str(data).expect("Failed to deserialize");
-    let mut ser = serde_json::Serializer::pretty(std::io::stdout());
-    value.serialize(&mut ser).expect("Failed to serialize");
+    let value: serde_json::Value = rson_rs::from_str(data).expect("Failed to deserialize");
+    let json = serde_json::to_string_pretty(&value).expect("Failed to serialize");
+    println!("{json}");
 }
