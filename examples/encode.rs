@@ -24,7 +24,7 @@ fn main() {
 
     let mut file = File::create("config.rson").expect("Failed to create file");
 
-    let s = to_string(&Config {
+    let out = to_string(&Config {
         boolean: false,
         float: 2.18,
         map: HashMap::from_iter(vec![(0, '1'), (1, '2'), (3, '5'), (8, '1')]),
@@ -35,5 +35,5 @@ fn main() {
     })
     .expect("Serialization failed");
 
-    file.write(s.as_bytes()).expect("Failed to write data to file");
+    file.write_all(out.as_bytes()).expect("Failed to write data to file");
 }
