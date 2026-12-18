@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::{io, mem};
 
@@ -10,10 +11,22 @@ use serde::{Serialize, Serializer};
 use self::error::{RsonSerError, RsonSerResult};
 use self::formatter::{CompactFormatter, Formatter, PrettyFormatter};
 use self::probe::is_nested_none;
+use crate::options::Options;
 
 pub mod error;
 pub mod formatter;
 mod probe;
+
+const RAW_IDENTIFIERS: &[&str] = &[
+    "None", "Some", "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "do", "dyn",
+    "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if", "impl", "in", "let", "loop", "macro",
+    "match", "mod", "move", "mut", "override", "priv", "pub", "ref", "return", "static", "struct", "trait", "true",
+    "try", "type", "typeof", "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
+];
+
+const RESERVED_IDENTIFIERS: &[&str] = &["Self", "_", "crate", "self", "super"];
+
+type Location = Vec<String>;
 
 pub fn to_string_compact<T: ?Sized + Serialize>(value: &T) -> RsonSerResult<String> {
     compact().to_string(value)
@@ -21,6 +34,14 @@ pub fn to_string_compact<T: ?Sized + Serialize>(value: &T) -> RsonSerResult<Stri
 
 pub fn to_string_pretty<T: ?Sized + Serialize>(value: &T) -> RsonSerResult<String> {
     pretty().to_string(value)
+}
+
+pub fn to_writer_compact<W: io::Write, T: ?Sized + Serialize>(writer: W, value: &T) -> RsonSerResult<()> {
+    compact().to_writer(writer, value)
+}
+
+pub fn to_writer_pretty<W: io::Write, T: ?Sized + Serialize>(writer: W, value: &T) -> RsonSerResult<()> {
+    pretty().to_writer(writer, value)
 }
 
 pub fn builder<F: Formatter + Clone>(formatter: F) -> RsonSerBuilder<F> {
@@ -37,7 +58,9 @@ pub fn pretty<'a>() -> RsonSerBuilder<PrettyFormatter<'a>> {
 
 pub struct RsonSerBuilder<F> {
     formatter: F,
-    vars: HashMap<Vec<String>, String>,
+    options: Options,
+    vars: HashMap<Location, String>,
+    comments: HashMap<Location, String>,
 }
 
 impl RsonSerBuilder<CompactFormatter> {
@@ -56,8 +79,15 @@ impl<F: Formatter + Clone> RsonSerBuilder<F> {
     pub fn with_formatter(formatter: F) -> Self {
         Self {
             formatter,
+            options: Options::default(),
             vars: HashMap::new(),
+            comments: HashMap::new(),
         }
+    }
+
+    pub fn with_options(mut self, options: Options) -> Self {
+        self.options = options;
+        self
     }
 
     pub fn with_vars(
@@ -79,11 +109,31 @@ impl<F: Formatter + Clone> RsonSerBuilder<F> {
         self
     }
 
+    pub fn with_comments(
+        mut self,
+        comments: impl IntoIterator<Item = (impl IntoIterator<Item = impl Into<String>>, impl Into<String>)>,
+    ) -> Self {
+        self.add_comments(comments);
+        self
+    }
+
+    pub fn add_comments(
+        &mut self,
+        comments: impl IntoIterator<Item = (impl IntoIterator<Item = impl Into<String>>, impl Into<String>)>,
+    ) -> &mut Self {
+        self.comments.extend(
+            comments
+                .into_iter()
+                .map(|(location, text)| (location.into_iter().map(Into::into).collect(), text.into())),
+        );
+        self
+    }
+
     pub fn to_string<T: ?Sized + Serialize>(&mut self, value: &T) -> RsonSerResult<String> {
         let mut buf = Vec::new();
         self.to_writer(&mut buf, value)?;
 
-        Ok(unsafe { String::from_utf8_unchecked(buf) })
+        String::from_utf8(buf).map_err(|err| RsonSerError::Utf8(err.utf8_error()))
     }
 
     pub fn to_string_var<T: ?Sized + Serialize>(
@@ -94,7 +144,7 @@ impl<F: Formatter + Clone> RsonSerBuilder<F> {
         let mut buf = Vec::new();
         self.to_writer_var(&mut buf, value, var_name)?;
 
-        Ok(unsafe { String::from_utf8_unchecked(buf) })
+        String::from_utf8(buf).map_err(|err| RsonSerError::Utf8(err.utf8_error()))
     }
 
     pub fn to_writer<T, W>(&mut self, writer: W, value: &T) -> RsonSerResult<()>
@@ -102,9 +152,9 @@ impl<F: Formatter + Clone> RsonSerBuilder<F> {
         W: io::Write,
         T: ?Sized + Serialize,
     {
-        let vars = mem::take(&mut self.vars);
-        let mut ser = RsonSerializer::with_formatter(writer, self.formatter.clone()).with_vars(vars);
-        ser.serialize(value)
+        let options = self.options.clone();
+        let mut ser = self.serializer(writer);
+        options.with_stack(|| ser.serialize(value))
     }
 
     pub fn to_writer_var<T, W>(&mut self, writer: W, value: &T, var_name: impl AsRef<str>) -> RsonSerResult<()>
@@ -112,19 +162,30 @@ impl<F: Formatter + Clone> RsonSerBuilder<F> {
         W: io::Write,
         T: ?Sized + Serialize,
     {
-        let vars = mem::take(&mut self.vars);
-        let mut ser = RsonSerializer::with_formatter(writer, self.formatter.clone()).with_vars(vars);
+        let options = self.options.clone();
+        let mut ser = self.serializer(writer);
+        ser.maybe_write_comment()?;
         ser.begin_let(var_name.as_ref())?;
-        ser.serialize(value)?;
+        options.with_stack(|| ser.serialize_value(value))?;
         ser.end_let()
+    }
+
+    fn serializer<W: io::Write>(&mut self, writer: W) -> RsonSerializer<W, F> {
+        RsonSerializer::with_formatter(writer, self.formatter.clone())
+            .with_options(&self.options)
+            .with_vars(mem::take(&mut self.vars))
+            .with_comments(mem::take(&mut self.comments))
     }
 }
 
 pub struct RsonSerializer<W, F = CompactFormatter> {
     writer: W,
     formatter: F,
-    vars: HashMap<Vec<String>, String>,
-    current_location: Vec<String>,
+    vars: HashMap<Location, String>,
+    comments: HashMap<Location, String>,
+    current_location: Location,
+    recursion_left: Option<usize>,
+    is_range_bound: bool,
 }
 
 impl<W: io::Write> RsonSerializer<W> {
@@ -148,13 +209,28 @@ impl<W: io::Write, F: Formatter> RsonSerializer<W, F> {
             writer,
             formatter,
             vars: HashMap::new(),
+            comments: HashMap::new(),
             current_location: Vec::new(),
+            recursion_left: Options::default().recursion_limit,
+            is_range_bound: false,
         }
+    }
+
+    #[inline]
+    pub fn with_options(mut self, options: &Options) -> Self {
+        self.recursion_left = options.recursion_limit;
+        self
     }
 
     #[inline]
     pub fn with_vars(mut self, vars: impl IntoIterator<Item = (Vec<String>, String)>) -> Self {
         self.vars.extend(vars);
+        self
+    }
+
+    #[inline]
+    pub fn with_comments(mut self, comments: impl IntoIterator<Item = (Vec<String>, String)>) -> Self {
+        self.comments.extend(comments);
         self
     }
 
@@ -191,7 +267,21 @@ impl<W: io::Write, F: Formatter> RsonSerializer<W, F> {
     }
 
     #[inline]
+    pub fn maybe_write_comment(&mut self) -> RsonSerResult<()> {
+        if let Some(text) = self.comments.get(&self.current_location) {
+            self.formatter.write_comment(&mut self.writer, text)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
     pub fn serialize<T: ?Sized + Serialize>(&mut self, value: &T) -> RsonSerResult<()> {
+        self.maybe_write_comment()?;
+        self.serialize_value(value)
+    }
+
+    #[inline]
+    pub fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> RsonSerResult<()> {
         if !self.maybe_write_var()? {
             value.serialize(self)?;
         }
@@ -204,14 +294,38 @@ impl<W: io::Write, F: Formatter> RsonSerializer<W, F> {
         Ok(())
     }
 
+    fn serialize_variant_name(&mut self, name: &str, variant: &str) -> RsonSerResult<()> {
+        self.formatter
+            .write_variant_name(&mut self.writer, &identifier(name)?, &identifier(variant)?)?;
+        Ok(())
+    }
+
     fn serialize_newtype_value<T: ?Sized + Serialize>(&mut self, value: &T) -> RsonSerResult<()> {
-        self.formatter.begin_tuple(&mut self.writer)?;
+        self.enter()?;
+        self.formatter.begin_newtype(&mut self.writer)?;
         self.current_location.push("0".to_string());
-        let result = self.serialize(value);
+        let result = self.serialize_value(value);
         self.current_location.pop();
         result?;
-        self.formatter.end_tuple(&mut self.writer)?;
+        self.formatter.end_newtype(&mut self.writer)?;
+        self.leave();
         Ok(())
+    }
+
+    fn enter(&mut self) -> RsonSerResult<()> {
+        if let Some(left) = &mut self.recursion_left {
+            if *left == 0 {
+                return Err(RsonSerError::ExceededRecursionLimit);
+            }
+            *left -= 1;
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        if let Some(left) = &mut self.recursion_left {
+            *left += 1;
+        }
     }
 
     #[inline]
@@ -228,6 +342,38 @@ impl<W: io::Write, F: Formatter> RsonSerializer<W, F> {
             }
         }
         (Default::default(), None)
+    }
+}
+
+fn identifier(name: &str) -> RsonSerResult<Cow<'_, str>> {
+    let mut chars = name.chars();
+    let is_valid = chars
+        .next()
+        .is_some_and(|first| first == '_' || unicode_ident::is_xid_start(first))
+        && chars.all(unicode_ident::is_xid_continue);
+
+    if !is_valid || RESERVED_IDENTIFIERS.contains(&name) {
+        Err(RsonSerError::InvalidIdentifier(name.to_string()))
+    } else if RAW_IDENTIFIERS.contains(&name) {
+        Ok(Cow::Owned(format!("r#{name}")))
+    } else {
+        Ok(Cow::Borrowed(name))
+    }
+}
+
+struct RangeState {
+    name: &'static str,
+    operator: &'static str,
+    is_started: bool,
+    is_operator_written: bool,
+    has_parens: bool,
+}
+
+fn range_operator(name: &str, len: usize) -> Option<&'static str> {
+    match (name, len) {
+        ("Range", 2) | ("RangeFrom", 1) | ("RangeTo", 1) => Some(".."),
+        ("RangeInclusive", 2) | ("RangeToInclusive", 1) => Some("..="),
+        _ => None,
     }
 }
 
@@ -325,7 +471,7 @@ where
     }
 
     fn serialize_bytes(self, value: &[u8]) -> Result<Self::Ok, Self::Error> {
-        self.formatter.write_byte_array(&mut self.writer, value)?;
+        self.formatter.write_byte_string(&mut self.writer, value)?;
         Ok(())
     }
 
@@ -339,9 +485,11 @@ where
         T: ?Sized + serde::Serialize,
     {
         let explicit = is_nested_none(value);
+        self.enter()?;
         self.formatter.begin_some(&mut self.writer, explicit)?;
         value.serialize(&mut *self)?;
         self.formatter.end_some(&mut self.writer, explicit)?;
+        self.leave();
         Ok(())
     }
 
@@ -351,7 +499,7 @@ where
     }
 
     fn serialize_unit_struct(self, name: &'static str) -> Result<Self::Ok, Self::Error> {
-        self.serialize_name(name)?;
+        self.serialize_name(identifier(name)?.as_ref())?;
         Ok(())
     }
 
@@ -361,15 +509,14 @@ where
         _variant_index: u32,
         variant: &'static str,
     ) -> Result<Self::Ok, Self::Error> {
-        self.formatter.write_variant_name(&mut self.writer, name, variant)?;
-        Ok(())
+        self.serialize_variant_name(name, variant)
     }
 
     fn serialize_newtype_struct<T>(self, name: &'static str, value: &T) -> Result<Self::Ok, Self::Error>
     where
         T: ?Sized + serde::Serialize,
     {
-        self.serialize_name(name)?;
+        self.serialize_name(identifier(name)?.as_ref())?;
         self.serialize_newtype_value(value)
     }
 
@@ -388,11 +535,13 @@ where
     }
 
     fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+        self.enter()?;
         self.formatter.begin_array(&mut self.writer)?;
         Ok(RsonCompoundSerializer::new(self))
     }
 
     fn serialize_tuple(self, _len: usize) -> Result<Self::SerializeTuple, Self::Error> {
+        self.enter()?;
         self.formatter.begin_tuple(&mut self.writer)?;
         Ok(RsonCompoundSerializer::new(self).with_plain_tuple())
     }
@@ -402,7 +551,8 @@ where
         name: &'static str,
         _len: usize,
     ) -> Result<Self::SerializeTupleStruct, Self::Error> {
-        self.serialize_name(name)?;
+        self.enter()?;
+        self.serialize_name(identifier(name)?.as_ref())?;
         self.formatter.begin_tuple(&mut self.writer)?;
         Ok(RsonCompoundSerializer::new(self))
     }
@@ -414,23 +564,36 @@ where
         variant: &'static str,
         _len: usize,
     ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+        self.enter()?;
         self.serialize_unit_variant(name, variant_index, variant)?;
         self.formatter.begin_tuple(&mut self.writer)?;
         Ok(RsonCompoundSerializer::new(self))
     }
 
     fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+        self.enter()?;
         self.formatter.before_begin_map(&mut self.writer)?;
         self.formatter.begin_struct(&mut self.writer)?;
         Ok(RsonCompoundSerializer::new(self))
     }
 
-    fn serialize_struct(self, name: &'static str, _len: usize) -> Result<Self::SerializeStruct, Self::Error> {
-        self.formatter.before_begin_struct(&mut self.writer, name)?;
-        self.formatter.begin_struct(&mut self.writer)?;
+    fn serialize_struct(self, name: &'static str, len: usize) -> Result<Self::SerializeStruct, Self::Error> {
+        self.enter()?;
 
-        let (to_skip_fields, rest_var) = self.get_struct_fields_to_skip();
-        Ok(RsonCompoundSerializer::new(self).with_rest_struct(to_skip_fields, rest_var))
+        if let Some(operator) = range_operator(name, len) {
+            let has_parens = self.is_range_bound;
+            return Ok(RsonCompoundSerializer::new(self).with_range(RangeState {
+                name,
+                operator,
+                is_started: false,
+                is_operator_written: false,
+                has_parens,
+            }));
+        }
+
+        let mut compound = RsonCompoundSerializer::new(self);
+        compound.begin_struct(name)?;
+        Ok(compound)
     }
 
     fn serialize_struct_variant(
@@ -440,6 +603,7 @@ where
         variant: &'static str,
         _len: usize,
     ) -> Result<Self::SerializeStructVariant, Self::Error> {
+        self.enter()?;
         self.serialize_unit_variant(name, variant_index, variant)?;
         self.formatter.before_begin_struct(&mut self.writer, "")?;
         self.formatter.begin_struct(&mut self.writer)?;
@@ -455,6 +619,7 @@ pub struct RsonCompoundSerializer<'a, W: 'a, F: 'a> {
     to_skip_struct_fields: Vec<String>,
     rest_struct_var: Option<String>,
     is_plain_tuple: bool,
+    range: Option<RangeState>,
 }
 
 impl<'a, W, F> RsonCompoundSerializer<'a, W, F>
@@ -469,7 +634,87 @@ where
             to_skip_struct_fields: Vec::new(),
             rest_struct_var: None,
             is_plain_tuple: false,
+            range: None,
         }
+    }
+
+    fn with_range(mut self, range: RangeState) -> Self {
+        self.range = Some(range);
+        self
+    }
+
+    fn begin_struct(&mut self, name: &'static str) -> RsonSerResult<()> {
+        self.ser
+            .formatter
+            .before_begin_struct(&mut self.ser.writer, &identifier(name)?)?;
+        self.ser.formatter.begin_struct(&mut self.ser.writer)?;
+
+        let (to_skip_fields, rest_var) = self.ser.get_struct_fields_to_skip();
+        self.to_skip_struct_fields = to_skip_fields;
+        self.rest_struct_var = rest_var;
+        Ok(())
+    }
+
+    fn begin_range(&mut self, first_key: Option<&str>) -> RsonSerResult<()> {
+        let Some(range) = &mut self.range else {
+            return Ok(());
+        };
+        if range.is_started {
+            return Ok(());
+        }
+
+        let expected_key = if range.name.starts_with("RangeTo") {
+            "end"
+        } else {
+            "start"
+        };
+        if first_key == Some(expected_key) {
+            range.is_started = true;
+            if range.has_parens {
+                self.ser.writer.write_all(b"(")?;
+            }
+            Ok(())
+        } else {
+            let name = range.name;
+            self.range = None;
+            self.begin_struct(name)
+        }
+    }
+
+    fn serialize_range_bound<T>(&mut self, key: &'static str, value: &T) -> RsonSerResult<()>
+    where
+        T: ?Sized + Serialize,
+    {
+        let is_start = match key {
+            "start" => true,
+            "end" => false,
+            _ => return Err(RsonSerError::Message(format!("Unsupported range field `{key}`"))),
+        };
+
+        if !is_start {
+            self.write_range_operator()?;
+        }
+
+        self.locate_next_struct_key(key);
+        let was_range_bound = mem::replace(&mut self.ser.is_range_bound, true);
+        let result = self.ser.serialize_value(value);
+        self.ser.is_range_bound = was_range_bound;
+        result?;
+
+        if is_start {
+            self.write_range_operator()?;
+        }
+        Ok(())
+    }
+
+    fn write_range_operator(&mut self) -> RsonSerResult<()> {
+        if let Some(range) = &mut self.range
+            && !range.is_operator_written
+        {
+            range.is_operator_written = true;
+            self.ser.writer.write_all(range.operator.as_bytes())?;
+        }
+        Ok(())
     }
 
     fn with_plain_tuple(mut self) -> Self {
@@ -544,9 +789,7 @@ where
             .begin_array_value(&mut self.ser.writer, self.current_element_index == 0)?;
 
         self.locate_next_seq_element();
-        if !self.ser.maybe_write_var()? {
-            value.serialize(&mut *self.ser)?;
-        }
+        self.ser.serialize(value)?;
 
         self.ser.formatter.end_array_value(&mut self.ser.writer)?;
         Ok(())
@@ -555,6 +798,7 @@ where
     fn end(mut self) -> Result<Self::Ok, Self::Error> {
         self.ser.formatter.end_array(&mut self.ser.writer)?;
         self.locate_end_seq_element();
+        self.ser.leave();
         Ok(())
     }
 }
@@ -580,6 +824,7 @@ where
         }
         self.ser.formatter.end_tuple(&mut self.ser.writer)?;
         self.locate_end_seq_element();
+        self.ser.leave();
         Ok(())
     }
 }
@@ -641,9 +886,7 @@ where
             .begin_struct_key(&mut self.ser.writer, self.current_element_index == 0)?;
 
         self.locate_next_map_key(key)?;
-        if !self.ser.maybe_write_var()? {
-            key.serialize(&mut *self.ser)?;
-        }
+        self.ser.serialize(key)?;
 
         self.ser.formatter.end_struct_key(&mut self.ser.writer)?;
         Ok(())
@@ -656,9 +899,7 @@ where
         self.ser.formatter.begin_struct_value(&mut self.ser.writer)?;
 
         self.locate_next_map_value();
-        if !self.ser.maybe_write_var()? {
-            value.serialize(&mut *self.ser)?;
-        }
+        self.ser.serialize_value(value)?;
         self.ser.formatter.end_struct_value(&mut self.ser.writer)?;
         Ok(())
     }
@@ -666,6 +907,7 @@ where
     fn end(mut self) -> Result<Self::Ok, Self::Error> {
         self.ser.formatter.end_struct(&mut self.ser.writer)?;
         self.locate_end_map_pair();
+        self.ser.leave();
         Ok(())
     }
 }
@@ -682,6 +924,11 @@ where
     where
         T: ?Sized + Serialize,
     {
+        self.begin_range(Some(key))?;
+        if self.range.is_some() {
+            return self.serialize_range_bound(key, value);
+        }
+
         if self.to_skip_struct_fields.iter().any(|field| field == key) {
             return Ok(());
         }
@@ -691,22 +938,32 @@ where
             .begin_struct_key(&mut self.ser.writer, self.current_element_index == 0)?;
 
         self.locate_next_struct_key(key);
+        self.ser.maybe_write_comment()?;
 
+        let name = identifier(key)?;
         let var_name = self.ser.find_var_name();
-        if var_name.map(|name| name != key).unwrap_or(true) {
-            self.ser.serialize_name(key)?;
+        if var_name.map(|var_name| *var_name != name).unwrap_or(true) {
+            self.ser.serialize_name(name.as_ref())?;
             self.ser.formatter.end_struct_key(&mut self.ser.writer)?;
             self.ser.formatter.begin_struct_value(&mut self.ser.writer)?;
         }
 
-        if !self.ser.maybe_write_var()? {
-            value.serialize(&mut *self.ser)?;
-        }
+        self.ser.serialize_value(value)?;
         self.ser.formatter.end_struct_value(&mut self.ser.writer)?;
         Ok(())
     }
 
     fn end(mut self) -> Result<Self::Ok, Self::Error> {
+        self.begin_range(None)?;
+        if let Some(range) = &self.range {
+            if range.has_parens {
+                self.ser.writer.write_all(b")")?;
+            }
+            self.locate_end_seq_element();
+            self.ser.leave();
+            return Ok(());
+        }
+
         if !self.to_skip_struct_fields.is_empty() {
             self.ser.formatter.rest_struct(
                 &mut self.ser.writer,
@@ -716,6 +973,7 @@ where
         }
         self.ser.formatter.end_struct(&mut self.ser.writer)?;
         self.locate_end_seq_element();
+        self.ser.leave();
         Ok(())
     }
 }

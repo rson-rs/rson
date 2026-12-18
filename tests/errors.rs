@@ -1,5 +1,5 @@
 use rson_rs::de;
-use rson_rs::de::error::{Position, RsonDeError};
+use rson_rs::de::error::{Position, RsonDeError, RsonDeErrorKind, Span};
 use serde_derive::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -29,15 +29,22 @@ fn message<T: serde::de::DeserializeOwned + std::fmt::Debug>(input: &str) -> Str
 #[test]
 fn syntax_error() {
     let err = error::<Vec<u8>>("[1,\n 2 3]");
-    assert!(matches!(err, RsonDeError::Parse { .. }), "{err:?}");
+    assert!(matches!(err.kind, RsonDeErrorKind::Syntax(_)), "{err:?}");
     assert_eq!(err.position(), Some(Position { line: 2, column: 4 }));
+    assert_eq!(
+        err.span,
+        Some(Span {
+            start: Position { line: 2, column: 4 },
+            end: Position { line: 2, column: 5 },
+        })
+    );
     assert!(err.to_string().starts_with("2:4: "), "{err}");
 }
 
 #[test]
 fn empty_input() {
-    assert!(matches!(error::<u8>(""), RsonDeError::NoStatements));
-    assert!(matches!(error::<u8>("let a = 1;"), RsonDeError::ReturnExprNotFound));
+    assert_eq!(error::<u8>(""), RsonDeErrorKind::NoStatements.into());
+    assert_eq!(error::<u8>("let a = 1;"), RsonDeErrorKind::ReturnExprNotFound.into());
 }
 
 #[test]
@@ -85,7 +92,7 @@ fn number_out_of_range() {
 fn unknown_variable() {
     let err = error::<Vec<u8>>("[1, x]");
     assert!(
-        matches!(&err, RsonDeError::UnknownVar { name, .. } if name == "x"),
+        matches!(&err.kind, RsonDeErrorKind::UnknownVar(name) if name == "x"),
         "{err:?}"
     );
     assert_eq!(err.to_string(), "1:5: Unknown variable `x`");
@@ -99,14 +106,14 @@ fn unknown_variable() {
         .unwrap()
         .deserialize_var::<u8>("x")
         .unwrap_err();
-    assert!(matches!(err, RsonDeError::VarNotFound(name) if name == "x"));
+    assert_eq!(err, RsonDeErrorKind::VarNotFound("x".to_string()).into());
 }
 
 #[test]
 fn duplicate_variable() {
     let err = error::<u8>("let a = 1;\nlet b = a;\nlet a = 2;\nb");
     assert!(
-        matches!(&err, RsonDeError::DuplicateVar { name, .. } if name == "a"),
+        matches!(&err.kind, RsonDeErrorKind::DuplicateVar(name) if name == "a"),
         "{err:?}"
     );
     assert_eq!(err.to_string(), "3:5: Variable `a` is already defined");
@@ -130,20 +137,20 @@ fn recursive_variable() {
         message::<u8>("let a = b;\nlet b = a;\na"),
         "2:9: Variable `a` is defined recursively"
     );
-    assert!(matches!(
-        error::<u8>("let a = Point { x: a.x, y: 1 };\na.x.y"),
-        RsonDeError::Parse { .. }
-    ));
-    assert!(matches!(
-        error::<Point>("let a = Point { x: 1, ..b };\nlet b = Point { x: 1, ..a };\na"),
-        RsonDeError::Parse { .. }
-    ));
+    assert_eq!(
+        error::<u8>("let a = Point { x: a.x, y: 1 };\na.x.y").kind,
+        RsonDeErrorKind::ExceededRecursionLimit
+    );
+    assert_eq!(
+        error::<Point>("let a = Point { x: 1, ..b };\nlet b = Point { x: 1, ..a };\na").kind,
+        RsonDeErrorKind::ExceededRecursionLimit
+    );
 }
 
 #[test]
 fn unsupported_statement() {
     let err = error::<u8>("let a = 1;\nuse std::fmt;\na");
-    assert!(matches!(err, RsonDeError::UnsupportedStmt { .. }), "{err:?}");
+    assert!(matches!(err.kind, RsonDeErrorKind::UnsupportedStmt(_)), "{err:?}");
     assert_eq!(err.to_string(), "2:1: Unsupported statement `use std::fmt;`");
 
     assert_eq!(message::<u8>("struct A;\n1"), "1:1: Unsupported statement `struct A;`");
@@ -159,16 +166,19 @@ fn unsupported_statement() {
 fn serde_error_has_position() {
     assert_eq!(
         message::<Vec<Point>>("[\n    Point { x: 1, y: 2 },\n    Point { x: 1 },\n]"),
-        "3:5: missing field `y`"
+        "3:5: Missing field `y` in struct `Point`"
     );
     assert_eq!(
         message::<Point>("Point { x: 1, y: 2, y: 3 }"),
-        "1:1: duplicate field `y`"
+        "1:1: Duplicate field `y` in struct `Point`"
     );
 
     let err = error::<Vec<Color>>("[Red, Blue]");
-    assert!(matches!(err, RsonDeError::Serde { .. }), "{err:?}");
-    assert_eq!(err.to_string(), "1:7: unknown variant `Blue`, expected `Red` or `Rgb`");
+    assert!(matches!(err.kind, RsonDeErrorKind::UnknownVariant { .. }), "{err:?}");
+    assert_eq!(
+        err.to_string(),
+        "1:7: Unknown variant `Blue` in enum `Color`, expected `Red` or `Rgb`"
+    );
 
     assert_eq!(
         message::<Color>("Color::Rgb(1, 2)"),

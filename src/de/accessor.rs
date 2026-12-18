@@ -5,18 +5,18 @@ use syn::{Expr, ExprCall, Ident};
 
 use super::RsonDeserializer;
 use super::error::{RsonDeError, RsonDeResult};
-use super::parser::RsonParser;
+use super::parser::ident_name;
 
 pub struct RsonSeqAccessor<'a> {
-    parser: &'a RsonParser,
+    deserializer: RsonDeserializer<'a>,
     elems: Vec<&'a Expr>,
     index: usize,
 }
 
 impl<'a> RsonSeqAccessor<'a> {
-    pub fn new(parser: &'a RsonParser, elems: impl IntoIterator<Item = &'a Expr>) -> Self {
+    pub fn new(deserializer: RsonDeserializer<'a>, elems: impl IntoIterator<Item = &'a Expr>) -> Self {
         Self {
-            parser,
+            deserializer,
             elems: elems.into_iter().collect(),
             index: 0,
         }
@@ -35,7 +35,7 @@ impl<'a, 'de> SeqAccess<'de> for RsonSeqAccessor<'a> {
         };
         self.index += 1;
 
-        let deserializer = RsonDeserializer::new_with_expr(self.parser, elem);
+        let deserializer = self.deserializer.child(elem)?;
         seed.deserialize(deserializer).map(Some).map_err(|err| err.at(*elem))
     }
 
@@ -45,21 +45,24 @@ impl<'a, 'de> SeqAccess<'de> for RsonSeqAccessor<'a> {
 }
 
 pub struct RsonMapAccessor<'a> {
-    parser: &'a RsonParser,
+    deserializer: RsonDeserializer<'a>,
     elems: Vec<(&'a Expr, &'a Expr)>,
     index: usize,
 }
 
 impl<'a> RsonMapAccessor<'a> {
-    pub fn new(parser: &'a RsonParser, elems: impl IntoIterator<Item = (&'a Expr, &'a Expr)>) -> Self {
+    pub fn new(deserializer: RsonDeserializer<'a>, elems: impl IntoIterator<Item = (&'a Expr, &'a Expr)>) -> Self {
         Self {
-            parser,
+            deserializer,
             elems: elems.into_iter().collect(),
             index: 0,
         }
     }
 
-    pub fn from_pairs(parser: &'a RsonParser, pairs: impl IntoIterator<Item = &'a Expr>) -> RsonDeResult<Self> {
+    pub fn from_pairs(
+        deserializer: RsonDeserializer<'a>,
+        pairs: impl IntoIterator<Item = &'a Expr>,
+    ) -> RsonDeResult<Self> {
         let elems = pairs
             .into_iter()
             .map(|pair| match pair {
@@ -68,7 +71,7 @@ impl<'a> RsonMapAccessor<'a> {
             })
             .collect::<RsonDeResult<Vec<_>>>()?;
 
-        Ok(Self::new(parser, elems))
+        Ok(Self::new(deserializer, elems))
     }
 }
 
@@ -83,7 +86,7 @@ impl<'a, 'de> MapAccess<'de> for RsonMapAccessor<'a> {
             return Ok(None);
         };
 
-        let deserializer = RsonDeserializer::new_with_expr(self.parser, key_expr);
+        let deserializer = self.deserializer.child(key_expr)?;
         seed.deserialize(deserializer)
             .map(Some)
             .map_err(|err| err.at(*key_expr))
@@ -96,7 +99,7 @@ impl<'a, 'de> MapAccess<'de> for RsonMapAccessor<'a> {
         let (_, val_expr) = self.elems[self.index];
         self.index += 1;
 
-        let deserializer = RsonDeserializer::new_with_expr(self.parser, val_expr);
+        let deserializer = self.deserializer.child(val_expr)?;
         seed.deserialize(deserializer).map_err(|err| err.at(val_expr))
     }
 
@@ -106,15 +109,21 @@ impl<'a, 'de> MapAccess<'de> for RsonMapAccessor<'a> {
 }
 
 pub struct RsonFieldMapAccessor<'a> {
-    parser: &'a RsonParser,
+    deserializer: RsonDeserializer<'a>,
+    struct_name: &'a str,
     elems: Vec<(&'a Ident, &'a Expr)>,
     index: usize,
 }
 
 impl<'a> RsonFieldMapAccessor<'a> {
-    pub fn new(parser: &'a RsonParser, elems: impl IntoIterator<Item = (&'a Ident, &'a Expr)>) -> Self {
+    pub fn new(
+        deserializer: RsonDeserializer<'a>,
+        struct_name: &'a str,
+        elems: impl IntoIterator<Item = (&'a Ident, &'a Expr)>,
+    ) -> Self {
         Self {
-            parser,
+            deserializer,
+            struct_name,
             elems: elems.into_iter().collect(),
             index: 0,
         }
@@ -132,8 +141,10 @@ impl<'a, 'de> MapAccess<'de> for RsonFieldMapAccessor<'a> {
             return Ok(None);
         };
 
-        let deserializer: StringDeserializer<RsonDeError> = field.to_string().into_deserializer();
-        seed.deserialize(deserializer).map(Some).map_err(|err| err.at(*field))
+        let deserializer: StringDeserializer<RsonDeError> = ident_name(field).into_deserializer();
+        seed.deserialize(deserializer)
+            .map(Some)
+            .map_err(|err| err.with_outer(self.struct_name).at(*field))
     }
 
     fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
@@ -143,7 +154,7 @@ impl<'a, 'de> MapAccess<'de> for RsonFieldMapAccessor<'a> {
         let (_, val_expr) = self.elems[self.index];
         self.index += 1;
 
-        let deserializer = RsonDeserializer::new_with_expr(self.parser, val_expr);
+        let deserializer = self.deserializer.child(val_expr)?;
         seed.deserialize(deserializer).map_err(|err| err.at(val_expr))
     }
 
@@ -152,13 +163,58 @@ impl<'a, 'de> MapAccess<'de> for RsonFieldMapAccessor<'a> {
     }
 }
 
+pub struct RsonVariantMapAccessor<'a> {
+    deserializer: RsonDeserializer<'a>,
+    variant: Option<String>,
+}
+
+impl<'a> RsonVariantMapAccessor<'a> {
+    pub fn new(deserializer: RsonDeserializer<'a>, variant: String) -> Self {
+        Self {
+            deserializer,
+            variant: Some(variant),
+        }
+    }
+}
+
+impl<'a, 'de> MapAccess<'de> for RsonVariantMapAccessor<'a> {
+    type Error = RsonDeError;
+
+    fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
+    where
+        K: DeserializeSeed<'de>,
+    {
+        let Some(variant) = self.variant.take() else {
+            return Ok(None);
+        };
+
+        let deserializer: StringDeserializer<RsonDeError> = variant.into_deserializer();
+        seed.deserialize(deserializer).map(Some)
+    }
+
+    fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
+    where
+        V: DeserializeSeed<'de>,
+    {
+        seed.deserialize(self.deserializer.variant_content())
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(usize::from(self.variant.is_some()))
+    }
+}
+
 pub struct RsonEnumAccessor<'a> {
     deserializer: RsonDeserializer<'a>,
+    enum_name: &'a str,
 }
 
 impl<'a> RsonEnumAccessor<'a> {
-    pub fn new(deserializer: RsonDeserializer<'a>) -> Self {
-        Self { deserializer }
+    pub fn new(deserializer: RsonDeserializer<'a>, enum_name: &'a str) -> Self {
+        Self {
+            deserializer,
+            enum_name,
+        }
     }
 }
 
@@ -170,7 +226,9 @@ impl<'a, 'de> EnumAccess<'de> for RsonEnumAccessor<'a> {
     where
         V: DeserializeSeed<'de>,
     {
-        let value = seed.deserialize(self.deserializer)?;
+        let value = seed
+            .deserialize(self.deserializer)
+            .map_err(|err| err.with_outer(self.enum_name))?;
         Ok((value, self))
     }
 }
@@ -192,7 +250,7 @@ impl<'a, 'de> VariantAccess<'de> for RsonEnumAccessor<'a> {
         let expr = self.deserializer.current_expr;
         match expr {
             Expr::Call(ExprCall { args, .. }) if args.len() == 1 => {
-                seed.deserialize(self.deserializer.duplicate_for_expr(&args[0]))
+                seed.deserialize(self.deserializer.child(&args[0])?)
             },
             _ => Err(RsonDeError::unexpected("newtype variant", expr)),
         }

@@ -9,7 +9,7 @@ pub(super) fn is_nested_none<T: ?Sized + Serialize>(value: &T) -> bool {
 struct NoneProbe;
 
 fn not_option<T>() -> Result<T, RsonSerError> {
-    Err(RsonSerError::Serde(String::new()))
+    Err(RsonSerError::Message(String::new()))
 }
 
 macro_rules! serialize_not_none {

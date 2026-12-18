@@ -2,13 +2,20 @@ use std::collections::{HashMap, HashSet};
 use std::ptr;
 use std::str::FromStr;
 
+use proc_macro2::{Span, TokenStream, TokenTree};
 use syn::parse::{Parse, ParseStream, Parser};
 use syn::punctuated::Punctuated;
-use syn::{Expr, ExprCall, ExprMacro, ExprPath, Local, Macro, Member, Pat, Stmt, StmtMacro, Token};
+use syn::{Expr, ExprCall, ExprMacro, ExprPath, Ident, Local, Macro, Member, Pat, Stmt, StmtMacro, Token};
 
-use crate::de::error::{RsonDeError, RsonDeResult, snippet};
+use crate::de::error::{RsonDeError, RsonDeErrorKind, RsonDeResult, snippet};
+use crate::options::Options;
 
 const MAX_RESOLVE_DEPTH: usize = 128;
+
+const NESTING_KEYWORDS: &[&str] = &[
+    "as", "async", "await", "box", "break", "const", "continue", "dyn", "else", "for", "if", "impl", "in", "let",
+    "loop", "match", "move", "mut", "ref", "return", "static", "unsafe", "while", "yield",
+];
 
 #[derive(Debug, Default, Clone)]
 pub struct RsonParser {
@@ -20,12 +27,22 @@ impl FromStr for RsonParser {
     type Err = RsonDeError;
 
     fn from_str(input: &str) -> Result<Self, Self::Err> {
-        let statements = syn::Block::parse_within.parse_str(input)?;
-        Self::new(statements)
+        Self::parse(input, &Options::default())
     }
 }
 
 impl RsonParser {
+    pub fn parse(input: &str, options: &Options) -> RsonDeResult<Self> {
+        let tokens = TokenStream::from_str(input).map_err(syn::Error::from)?;
+        if let Some(limit) = options.recursion_limit {
+            check_nesting(tokens.clone(), limit)
+                .map_err(|span| RsonDeError::new(RsonDeErrorKind::ExceededRecursionLimit, Some(span.into())))?;
+        }
+
+        let statements = options.with_stack(|| syn::Block::parse_within.parse2(tokens))?;
+        Self::new(statements)
+    }
+
     pub fn new(mut statements: Vec<Stmt>) -> RsonDeResult<Self> {
         let return_expr = match statements.pop() {
             Some(Stmt::Expr(expr, None)) => Some(expr),
@@ -88,7 +105,7 @@ impl RsonParser {
             expr = resolved;
         }
 
-        Err(RsonDeError::parse("Too deep or recursive variable definition", expr))
+        Err(RsonDeError::exceeded_recursion_limit(expr))
     }
 
     pub fn find_field_init_expr<'a>(&'a self, base: &'a Expr, member: &Member) -> RsonDeResult<&'a Expr> {
@@ -149,7 +166,11 @@ impl RsonParser {
                 Member::Named(ident) => ident.to_string(),
                 Member::Unnamed(index) => index.index.to_string(),
             };
-            RsonDeError::parse(format!("No field `{name}` in `{}`", snippet(base_init)), member)
+            let kind = RsonDeErrorKind::NoField {
+                field: name,
+                base: snippet(base_init),
+            };
+            RsonDeError::spanned(kind, member)
         })
     }
 
@@ -179,10 +200,7 @@ impl RsonParser {
 
         if !nested {
             if state.watched_names.contains(&name) {
-                return Err(RsonDeError::parse(
-                    format!("Variable `{name}` is defined recursively"),
-                    source,
-                ));
+                return Err(RsonDeError::spanned(RsonDeErrorKind::RecursiveVar(name), source));
             }
             state.watched_names.insert(name);
         }
@@ -206,7 +224,7 @@ impl FindInitState {
     fn enter(&mut self, expr: &Expr) -> RsonDeResult<()> {
         self.depth += 1;
         if self.depth > MAX_RESOLVE_DEPTH {
-            return Err(RsonDeError::parse("Too deep or recursive variable definition", expr));
+            return Err(RsonDeError::exceeded_recursion_limit(expr));
         }
         Ok(())
     }
@@ -220,6 +238,18 @@ pub fn is_expr_path_none(expr: &Expr) -> bool {
     }
 }
 
+pub fn ident_name(ident: &Ident) -> String {
+    let name = ident.to_string();
+    match name.strip_prefix("r#") {
+        Some(unraw) => unraw.to_string(),
+        None => name,
+    }
+}
+
+pub fn ident_is(ident: &Ident, name: &str) -> bool {
+    ident == name || ident_name(ident) == name
+}
+
 pub fn expected_func_call_args(expr: &Expr, name: impl AsRef<str>, args_count: usize) -> Option<Vec<&Expr>> {
     if let Expr::Call(ExprCall { func, args, .. }) = expr
         && let Expr::Path(ExprPath { path, .. }) = func.as_ref()
@@ -229,7 +259,7 @@ pub fn expected_func_call_args(expr: &Expr, name: impl AsRef<str>, args_count: u
         if (name.is_empty() // Allow for enum tuple struct variant
                 || path
                     .get_ident()
-                    .map(|ident| ident == name)
+                    .map(|ident| ident_is(ident, name))
                     .unwrap_or(false))
             && args.len() == args_count
         {
@@ -237,6 +267,61 @@ pub fn expected_func_call_args(expr: &Expr, name: impl AsRef<str>, args_count: u
         }
     }
     None
+}
+
+pub fn some_call_arg(expr: &Expr) -> Option<&Expr> {
+    if let Expr::Call(ExprCall { func, args, .. }) = expr
+        && let Expr::Path(ExprPath { path, .. }) = func.as_ref()
+        && path.get_ident().map(|ident| ident == "Some").unwrap_or(false)
+        && args.len() == 1
+    {
+        return args.first();
+    }
+    None
+}
+
+fn check_nesting(tokens: TokenStream, limit: usize) -> Result<usize, Span> {
+    let mut max_depth = 0;
+    let mut weight = 0;
+    let mut groups = 0;
+    let mut max_group_depth = 0;
+
+    for token in tokens {
+        match &token {
+            TokenTree::Punct(punct) => match punct.as_char() {
+                ',' | ';' => {
+                    weight = 0;
+                    groups = 0;
+                    max_group_depth = 0;
+                },
+                ':' => (),
+                _ => weight += 1,
+            },
+            TokenTree::Ident(ident) => {
+                if NESTING_KEYWORDS.iter().any(|keyword| ident == keyword) {
+                    weight += 1;
+                }
+            },
+            TokenTree::Group(group) => {
+                if limit == 0 {
+                    return Err(group.span_open());
+                }
+                let group_depth = check_nesting(group.stream(), limit - 1)? + 1;
+
+                groups += 1;
+                max_group_depth = max_group_depth.max(group_depth);
+            },
+            TokenTree::Literal(_) => (),
+        }
+
+        let depth = weight + groups.max(1) - 1 + max_group_depth;
+        if depth > limit {
+            return Err(token.span());
+        }
+        max_depth = max_depth.max(depth);
+    }
+
+    Ok(max_depth)
 }
 
 pub fn is_map_macro(mac: &Macro) -> bool {

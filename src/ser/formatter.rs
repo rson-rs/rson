@@ -164,6 +164,29 @@ pub trait Formatter {
     }
 
     #[inline]
+    fn begin_newtype<W>(&mut self, writer: &mut W) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        writer.write_all(b"(")
+    }
+
+    #[inline]
+    fn end_newtype<W>(&mut self, writer: &mut W) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        writer.write_all(b")")
+    }
+
+    fn write_comment<W>(&mut self, writer: &mut W, text: &str) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        write_block_comment(writer, text)
+    }
+
+    #[inline]
     fn before_begin_string<W>(&mut self, _writer: &mut W) -> io::Result<()>
     where
         W: ?Sized + io::Write,
@@ -188,31 +211,22 @@ pub trait Formatter {
     }
 
     #[inline]
-    fn write_variant_name<W>(
-        &mut self,
-        writer: &mut W,
-        _enum_name: &'static str,
-        variant: &'static str,
-    ) -> io::Result<()>
+    fn write_variant_name<W>(&mut self, writer: &mut W, enum_name: &str, variant: &str) -> io::Result<()>
     where
         W: ?Sized + io::Write,
     {
+        self.write_raw(writer, enum_name)?;
+        self.write_raw(writer, b"::")?;
         self.write_raw(writer, variant)
     }
 
-    fn write_byte_array<W>(&mut self, writer: &mut W, value: &[u8]) -> io::Result<()>
+    fn write_byte_string<W>(&mut self, writer: &mut W, value: &[u8]) -> io::Result<()>
     where
         W: ?Sized + io::Write,
     {
-        self.begin_array(writer)?;
-        let mut first = true;
-        for byte in value {
-            self.begin_array_value(writer, first)?;
-            self.write_uint(writer, u64::from(*byte))?;
-            self.end_array_value(writer)?;
-            first = false;
-        }
-        self.end_array(writer)
+        writer.write_all(b"b\"")?;
+        write!(writer, "{}", value.escape_ascii())?;
+        writer.write_all(b"\"")
     }
 
     #[inline]
@@ -327,14 +341,24 @@ pub struct CompactFormatter;
 
 impl Formatter for CompactFormatter {}
 
+const MAX_TRACKED_DEPTH: usize = 128;
+
 #[derive(Clone, Copy, Debug)]
 pub struct PrettyFormatter<'a> {
     current_indent: usize,
+    depth: usize,
+    compact_levels: u128,
+    is_next_map: bool,
     indent: &'a [u8],
     has_value: bool,
     explicit_some: bool,
     full_enum_variant_name: bool,
     use_trailing_comma: bool,
+    compact_arrays: bool,
+    compact_tuples: bool,
+    compact_structs: bool,
+    compact_maps: bool,
+    depth_limit: Option<usize>,
 }
 
 impl<'a> Default for PrettyFormatter<'a> {
@@ -351,11 +375,19 @@ impl<'a> PrettyFormatter<'a> {
     pub fn with_indent(indent: &'a [u8]) -> Self {
         PrettyFormatter {
             current_indent: 0,
+            depth: 0,
+            compact_levels: 0,
+            is_next_map: false,
             indent,
             has_value: false,
             explicit_some: false,
             full_enum_variant_name: true,
             use_trailing_comma: true,
+            compact_arrays: false,
+            compact_tuples: false,
+            compact_structs: false,
+            compact_maps: false,
+            depth_limit: None,
         }
     }
 
@@ -372,6 +404,98 @@ impl<'a> PrettyFormatter<'a> {
     pub fn with_use_trailing_comma(mut self, use_trailing_comma: bool) -> Self {
         self.use_trailing_comma = use_trailing_comma;
         self
+    }
+
+    pub fn with_compact_arrays(mut self, compact_arrays: bool) -> Self {
+        self.compact_arrays = compact_arrays;
+        self
+    }
+
+    pub fn with_compact_tuples(mut self, compact_tuples: bool) -> Self {
+        self.compact_tuples = compact_tuples;
+        self
+    }
+
+    pub fn with_compact_structs(mut self, compact_structs: bool) -> Self {
+        self.compact_structs = compact_structs;
+        self
+    }
+
+    pub fn with_compact_maps(mut self, compact_maps: bool) -> Self {
+        self.compact_maps = compact_maps;
+        self
+    }
+
+    pub fn with_depth_limit(mut self, depth_limit: usize) -> Self {
+        self.depth_limit = Some(depth_limit);
+        self
+    }
+
+    fn is_compact(&self) -> bool {
+        self.depth < MAX_TRACKED_DEPTH && self.compact_levels & (1 << self.depth) != 0
+    }
+
+    fn open(&mut self, is_compact_kind: bool) {
+        self.depth += 1;
+        self.has_value = false;
+
+        let is_compact = self.depth < MAX_TRACKED_DEPTH
+            && (is_compact_kind || self.depth_limit.is_some_and(|limit| self.depth > limit));
+        if is_compact {
+            self.compact_levels |= 1 << self.depth;
+        } else {
+            if self.depth < MAX_TRACKED_DEPTH {
+                self.compact_levels &= !(1 << self.depth);
+            }
+            self.current_indent += 1;
+        }
+    }
+
+    fn close<W>(&mut self, writer: &mut W, compact_padding: &[u8]) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        let is_compact = self.is_compact();
+        if !is_compact {
+            self.current_indent -= 1;
+        }
+        self.depth -= 1;
+
+        if !self.has_value {
+            Ok(())
+        } else if is_compact {
+            writer.write_all(compact_padding)
+        } else {
+            writer.write_all(b"\n")?;
+            indent(writer, self.current_indent, self.indent)
+        }
+    }
+
+    fn begin_value<W>(&mut self, writer: &mut W, first: bool, compact_padding: &[u8]) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        if self.is_compact() {
+            writer.write_all(if first { compact_padding } else { b", " })
+        } else {
+            writer.write_all(if first || self.use_trailing_comma {
+                b"\n"
+            } else {
+                b",\n"
+            })?;
+            indent(writer, self.current_indent, self.indent)
+        }
+    }
+
+    fn end_value<W>(&mut self, writer: &mut W) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        if self.use_trailing_comma && !self.is_compact() {
+            writer.write_all(b",")?;
+        }
+        self.has_value = true;
+        Ok(())
     }
 }
 
@@ -415,8 +539,7 @@ impl<'a> Formatter for PrettyFormatter<'a> {
     where
         W: ?Sized + io::Write,
     {
-        self.current_indent += 1;
-        self.has_value = false;
+        self.open(self.compact_tuples);
         writer.write_all(b"(")
     }
 
@@ -425,13 +548,7 @@ impl<'a> Formatter for PrettyFormatter<'a> {
     where
         W: ?Sized + io::Write,
     {
-        self.current_indent -= 1;
-
-        if self.has_value {
-            writer.write_all(b"\n")?;
-            indent(writer, self.current_indent, self.indent)?;
-        }
-
+        self.close(writer, b"")?;
         writer.write_all(b")")
     }
 
@@ -440,11 +557,32 @@ impl<'a> Formatter for PrettyFormatter<'a> {
     where
         W: ?Sized + io::Write,
     {
-        if self.use_trailing_comma {
+        if self.use_trailing_comma && !self.is_compact() {
             Ok(())
         } else {
             writer.write_all(b",")
         }
+    }
+
+    fn write_comment<W>(&mut self, writer: &mut W, text: &str) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        if self.is_compact() {
+            write_block_comment(writer, text)?;
+            return writer.write_all(b" ");
+        }
+
+        for line in text.lines() {
+            writer.write_all(b"//")?;
+            if !line.is_empty() {
+                writer.write_all(b" ")?;
+                writer.write_all(line.as_bytes())?;
+            }
+            writer.write_all(b"\n")?;
+            indent(writer, self.current_indent, self.indent)?;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -452,8 +590,7 @@ impl<'a> Formatter for PrettyFormatter<'a> {
     where
         W: ?Sized + io::Write,
     {
-        self.current_indent += 1;
-        self.has_value = false;
+        self.open(self.compact_arrays);
         writer.write_all(b"[")
     }
 
@@ -462,13 +599,7 @@ impl<'a> Formatter for PrettyFormatter<'a> {
     where
         W: ?Sized + io::Write,
     {
-        self.current_indent -= 1;
-
-        if self.has_value {
-            writer.write_all(b"\n")?;
-            indent(writer, self.current_indent, self.indent)?;
-        }
-
+        self.close(writer, b"")?;
         writer.write_all(b"]")
     }
 
@@ -477,12 +608,7 @@ impl<'a> Formatter for PrettyFormatter<'a> {
     where
         W: ?Sized + io::Write,
     {
-        writer.write_all(if first || self.use_trailing_comma {
-            b"\n"
-        } else {
-            b",\n"
-        })?;
-        indent(writer, self.current_indent, self.indent)
+        self.begin_value(writer, first, b"")
     }
 
     #[inline]
@@ -490,11 +616,7 @@ impl<'a> Formatter for PrettyFormatter<'a> {
     where
         W: ?Sized + io::Write,
     {
-        if self.use_trailing_comma {
-            writer.write_all(b",")?;
-        }
-        self.has_value = true;
-        Ok(())
+        self.end_value(writer)
     }
 
     #[inline]
@@ -502,6 +624,7 @@ impl<'a> Formatter for PrettyFormatter<'a> {
     where
         W: ?Sized + io::Write,
     {
+        self.is_next_map = false;
         writer.write_all(name.as_bytes())?;
         writer.write_all(b" ")
     }
@@ -511,8 +634,12 @@ impl<'a> Formatter for PrettyFormatter<'a> {
     where
         W: ?Sized + io::Write,
     {
-        self.current_indent += 1;
-        self.has_value = false;
+        self.open(if self.is_next_map {
+            self.compact_maps
+        } else {
+            self.compact_structs
+        });
+        self.is_next_map = false;
         writer.write_all(b"{")
     }
 
@@ -521,13 +648,7 @@ impl<'a> Formatter for PrettyFormatter<'a> {
     where
         W: ?Sized + io::Write,
     {
-        self.current_indent -= 1;
-
-        if self.has_value {
-            writer.write_all(b"\n")?;
-            indent(writer, self.current_indent, self.indent)?;
-        }
-
+        self.close(writer, b" ")?;
         writer.write_all(b"}")
     }
 
@@ -536,12 +657,7 @@ impl<'a> Formatter for PrettyFormatter<'a> {
     where
         W: ?Sized + io::Write,
     {
-        writer.write_all(if first || self.use_trailing_comma {
-            b"\n"
-        } else {
-            b",\n"
-        })?;
-        indent(writer, self.current_indent, self.indent)
+        self.begin_value(writer, first, b" ")
     }
 
     #[inline]
@@ -557,11 +673,7 @@ impl<'a> Formatter for PrettyFormatter<'a> {
     where
         W: ?Sized + io::Write,
     {
-        if self.use_trailing_comma {
-            writer.write_all(b",")?;
-        }
-        self.has_value = true;
-        Ok(())
+        self.end_value(writer)
     }
 
     #[inline]
@@ -580,16 +692,12 @@ impl<'a> Formatter for PrettyFormatter<'a> {
     where
         W: ?Sized + io::Write,
     {
+        self.is_next_map = true;
         writer.write_all(b"map! ")
     }
 
     #[inline]
-    fn write_variant_name<W>(
-        &mut self,
-        writer: &mut W,
-        enum_name: &'static str,
-        variant: &'static str,
-    ) -> io::Result<()>
+    fn write_variant_name<W>(&mut self, writer: &mut W, enum_name: &str, variant: &str) -> io::Result<()>
     where
         W: ?Sized + io::Write,
     {
@@ -610,4 +718,13 @@ where
     }
 
     Ok(())
+}
+
+fn write_block_comment<W>(writer: &mut W, text: &str) -> io::Result<()>
+where
+    W: ?Sized + io::Write,
+{
+    writer.write_all(b"/* ")?;
+    writer.write_all(text.replace("*/", "* /").replace("/*", "/ *").as_bytes())?;
+    writer.write_all(b" */")
 }

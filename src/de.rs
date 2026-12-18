@@ -1,14 +1,24 @@
 use std::fmt::Display;
+use std::io;
 use std::str::FromStr;
 
 use paste::paste;
-use serde::de::Visitor;
+use serde::de::{DeserializeOwned, DeserializeSeed, Visitor};
 use serde::{Deserialize, Deserializer};
-use syn::{Expr, ExprCall, ExprLit, ExprPath, ExprStruct, ExprUnary, Ident, Lit, Member, Path, UnOp};
+use syn::spanned::Spanned;
+use syn::{
+    Expr, ExprCall, ExprLit, ExprPath, ExprRange, ExprStruct, ExprUnary, Ident, Lit, Member, Path, RangeLimits, UnOp,
+};
 
-use self::accessor::{RsonEnumAccessor, RsonFieldMapAccessor, RsonMapAccessor, RsonSeqAccessor};
-use self::error::{RsonDeError, RsonDeResult};
-use self::parser::{RsonParser, expected_func_call_args, is_expr_path_none, is_map_macro, parse_map_macro};
+use self::accessor::{
+    RsonEnumAccessor, RsonFieldMapAccessor, RsonMapAccessor, RsonSeqAccessor, RsonVariantMapAccessor,
+};
+use self::error::{RsonDeError, RsonDeErrorKind, RsonDeResult};
+use self::parser::{
+    RsonParser, expected_func_call_args, ident_is, ident_name, is_expr_path_none, is_map_macro, parse_map_macro,
+    some_call_arg,
+};
+use crate::options::Options;
 
 pub mod accessor;
 pub mod error;
@@ -17,7 +27,19 @@ pub mod parser;
 const MAX_STRUCT_REST_DEPTH: usize = 128;
 
 pub fn from_str<'de, T: Deserialize<'de>>(input: &str) -> RsonDeResult<T> {
-    builder().from_str(input)?.deserialize()
+    Options::default().from_str(input)
+}
+
+pub fn from_str_seed<'de, S: DeserializeSeed<'de>>(input: &str, seed: S) -> RsonDeResult<S::Value> {
+    Options::default().from_str_seed(input, seed)
+}
+
+pub fn from_bytes<'de, T: Deserialize<'de>>(input: &[u8]) -> RsonDeResult<T> {
+    Options::default().from_bytes(input)
+}
+
+pub fn from_reader<R: io::Read, T: DeserializeOwned>(reader: R) -> RsonDeResult<T> {
+    Options::default().from_reader(reader)
 }
 
 pub fn builder() -> RsonDeBuilder {
@@ -27,11 +49,15 @@ pub fn builder() -> RsonDeBuilder {
 #[derive(Debug, Default, Clone)]
 pub struct RsonDeBuilder {
     parser: RsonParser,
+    options: Options,
 }
 
 impl RsonDeBuilder {
     pub fn new(parser: RsonParser) -> Self {
-        Self { parser }
+        Self {
+            parser,
+            options: Options::default(),
+        }
     }
 
     pub fn with_parser(mut self, parser: RsonParser) -> Self {
@@ -39,15 +65,26 @@ impl RsonDeBuilder {
         self
     }
 
+    pub fn with_options(mut self, options: Options) -> Self {
+        self.options = options;
+        self
+    }
+
     pub fn from_str(mut self, input: impl AsRef<str>) -> RsonDeResult<Self> {
-        let parser = RsonParser::from_str(input.as_ref())?;
+        let parser = RsonParser::parse(input.as_ref(), &self.options)?;
         self.parser = parser;
         Ok(self)
     }
 
     pub fn deserialize<'de, T: Deserialize<'de>>(&self) -> RsonDeResult<T> {
-        let deserializer = RsonDeserializer::new(&self.parser)?;
-        Deserialize::deserialize(deserializer).map_err(|err| err.at(deserializer.current_expr))
+        self.deserialize_seed(std::marker::PhantomData)
+    }
+
+    pub fn deserialize_seed<'de, S: DeserializeSeed<'de>>(&self, seed: S) -> RsonDeResult<S::Value> {
+        let deserializer = RsonDeserializer::new(&self.parser)?.with_recursion_limit(self.options.recursion_limit);
+        self.options
+            .with_stack(|| seed.deserialize(deserializer))
+            .map_err(|err| err.at(deserializer.current_expr))
     }
 
     pub fn deserialize_var<'de, T: Deserialize<'de>>(&self, var_name: impl AsRef<str>) -> RsonDeResult<T> {
@@ -55,10 +92,13 @@ impl RsonDeBuilder {
         let expr = self
             .parser
             .get_var_expr(var_name)
-            .ok_or_else(|| RsonDeError::VarNotFound(var_name.to_string()))?;
+            .ok_or_else(|| RsonDeErrorKind::VarNotFound(var_name.to_string()))?;
 
-        let deserializer = RsonDeserializer::new_with_expr(&self.parser, expr);
-        Deserialize::deserialize(deserializer).map_err(|err| err.at(expr))
+        let deserializer =
+            RsonDeserializer::new_with_expr(&self.parser, expr).with_recursion_limit(self.options.recursion_limit);
+        self.options
+            .with_stack(|| Deserialize::deserialize(deserializer))
+            .map_err(|err| err.at(expr))
     }
 }
 
@@ -66,30 +106,61 @@ impl RsonDeBuilder {
 pub struct RsonDeserializer<'a> {
     parser: &'a RsonParser,
     current_expr: &'a Expr,
+    recursion_left: Option<usize>,
+    is_variant_content: bool,
 }
 
 impl<'a> RsonDeserializer<'a> {
     pub fn new(parser: &'a RsonParser) -> RsonDeResult<Self> {
         if parser.is_empty() {
-            return Err(RsonDeError::NoStatements);
+            return Err(RsonDeErrorKind::NoStatements.into());
         }
 
         let Some(current_expr) = parser.return_expr.as_ref() else {
-            return Err(RsonDeError::ReturnExprNotFound);
+            return Err(RsonDeErrorKind::ReturnExprNotFound.into());
         };
 
-        Ok(Self { parser, current_expr })
+        Ok(Self::new_with_expr(parser, current_expr))
     }
 
     pub fn new_with_expr(parser: &'a RsonParser, expr: &'a Expr) -> Self {
         Self {
             parser,
             current_expr: expr,
+            recursion_left: Options::default().recursion_limit,
+            is_variant_content: false,
         }
     }
 
+    pub fn with_recursion_limit(mut self, recursion_limit: Option<usize>) -> Self {
+        self.recursion_left = recursion_limit;
+        self
+    }
+
     pub fn duplicate_for_expr(&self, expr: &'a Expr) -> Self {
-        Self::new_with_expr(self.parser, expr)
+        Self {
+            current_expr: expr,
+            is_variant_content: false,
+            ..*self
+        }
+    }
+
+    pub fn child(&self, expr: &'a Expr) -> RsonDeResult<Self> {
+        let recursion_left = match self.recursion_left {
+            Some(0) => return Err(RsonDeError::exceeded_recursion_limit(expr)),
+            Some(left) => Some(left - 1),
+            None => None,
+        };
+
+        Ok(Self {
+            recursion_left,
+            ..self.duplicate_for_expr(expr)
+        })
+    }
+
+    fn variant_content(mut self) -> Self {
+        self.is_variant_content = true;
+        self
     }
 
     pub fn resolve_expr(&self, expr: &'a Expr) -> RsonDeResult<&'a Expr> {
@@ -113,7 +184,7 @@ impl<'a> RsonDeserializer<'a> {
                 return Ok(found_fields);
             };
 
-            let is_found = |name: &str| found_fields.iter().any(|(ident, _)| *ident == name);
+            let is_found = |name: &str| found_fields.iter().any(|(ident, _)| ident_is(ident, name));
             if expected_fields.is_some_and(|fields| fields.iter().all(|field| is_found(field))) {
                 return Ok(found_fields);
             }
@@ -125,7 +196,7 @@ impl<'a> RsonDeserializer<'a> {
 
             for (ident, expr) in named_fields(rest_struct) {
                 if !found_fields.iter().any(|(found, _)| *found == ident)
-                    && expected_fields.is_none_or(|fields| fields.iter().any(|field| ident == field))
+                    && expected_fields.is_none_or(|fields| fields.iter().any(|field| ident_is(ident, field)))
                 {
                     found_fields.push((ident, expr));
                 }
@@ -133,7 +204,61 @@ impl<'a> RsonDeserializer<'a> {
             rest = rest_struct.rest.as_deref();
         }
 
-        Err(RsonDeError::parse("Too deep or recursive struct update", struct_expr))
+        Err(RsonDeError::exceeded_recursion_limit(struct_expr))
+    }
+
+    fn visit_variant_map<'de, V: Visitor<'de>>(
+        &self,
+        expr: &'a Expr,
+        path: &Path,
+        visitor: V,
+    ) -> RsonDeResult<V::Value> {
+        let variant = path.segments.last().map(|segment| ident_name(&segment.ident));
+        match variant {
+            Some(variant) => {
+                let content = self.child(expr)?.variant_content();
+                visitor.visit_map(RsonVariantMapAccessor::new(content, variant))
+            },
+            None => Err(RsonDeError::unexpected("value", expr)),
+        }
+    }
+
+    fn visit_range<'de, V: Visitor<'de>>(
+        &self,
+        name: &str,
+        range: &'a ExprRange,
+        visitor: V,
+    ) -> RsonDeResult<V::Value> {
+        let (range_name, fields) = range_fields(range);
+        if !name.is_empty() && name != range_name {
+            return Err(RsonDeError::spanned(
+                RsonDeErrorKind::UnexpectedExpr {
+                    expected: format!("struct `{name}`"),
+                    found: error::snippet(range),
+                },
+                range,
+            ));
+        }
+
+        let idents: Vec<_> = fields
+            .iter()
+            .map(|(field, expr)| (Ident::new(field, range.span()), *expr))
+            .collect();
+        let fields = idents.iter().map(|(ident, expr)| (ident, *expr));
+
+        visitor.visit_map(RsonFieldMapAccessor::new(*self, range_name, fields))
+    }
+}
+
+fn range_fields(range: &ExprRange) -> (&'static str, Vec<(&'static str, &Expr)>) {
+    let is_closed = matches!(range.limits, RangeLimits::Closed(_));
+    match (range.start.as_deref(), range.end.as_deref(), is_closed) {
+        (Some(start), Some(end), false) => ("Range", vec![("start", start), ("end", end)]),
+        (Some(start), Some(end), true) => ("RangeInclusive", vec![("start", start), ("end", end)]),
+        (Some(start), None, _) => ("RangeFrom", vec![("start", start)]),
+        (None, Some(end), false) => ("RangeTo", vec![("end", end)]),
+        (None, Some(end), true) => ("RangeToInclusive", vec![("end", end)]),
+        (None, None, _) => ("RangeFull", vec![]),
     }
 }
 
@@ -178,10 +303,34 @@ where
     } else {
         digits.parse()
     };
-    result.map_err(|err| RsonDeError::parse(format!("Invalid {ty} value: {err}"), expr))
+    result.map_err(|err: T::Err| {
+        let kind = RsonDeErrorKind::InvalidNumber {
+            ty: ty.to_string(),
+            message: err.to_string(),
+        };
+        RsonDeError::spanned(kind, expr)
+    })
+}
+
+fn is_suffix_allowed(suffix: &str, ty: &str) -> bool {
+    suffix.is_empty() || suffix == ty || (suffix == "usize" && ty == "u64") || (suffix == "isize" && ty == "i64")
 }
 
 fn parse_int<T>(expr: &Expr, ty: &str) -> RsonDeResult<T>
+where
+    T: FromStr,
+    T::Err: Display,
+{
+    match number_lit(expr) {
+        Some((negative, Lit::Int(lit))) if is_suffix_allowed(lit.suffix(), ty) => {
+            parse_number(negative, lit.base10_digits(), ty, expr)
+        },
+        Some((false, Lit::Byte(lit))) if ty == "u8" => parse_number(false, &lit.value().to_string(), ty, expr),
+        _ => Err(mismatch(ty, expr)),
+    }
+}
+
+fn parse_any_int<T>(expr: &Expr, ty: &str) -> RsonDeResult<T>
 where
     T: FromStr,
     T::Err: Display,
@@ -223,8 +372,12 @@ where
     }
 
     match number_lit(expr) {
-        Some((negative, Lit::Float(lit))) => parse_number(negative, lit.base10_digits(), ty, expr),
-        Some((negative, Lit::Int(lit))) => parse_number(negative, lit.base10_digits(), ty, expr),
+        Some((negative, Lit::Float(lit))) if is_suffix_allowed(lit.suffix(), ty) => {
+            parse_number(negative, lit.base10_digits(), ty, expr)
+        },
+        Some((negative, Lit::Int(lit))) if lit.suffix().is_empty() || lit.suffix() == ty => {
+            parse_number(negative, lit.base10_digits(), ty, expr)
+        },
         _ => Err(mismatch(ty, expr)),
     }
 }
@@ -252,24 +405,38 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
     {
         let expr = self.resolve_current_expr()?;
 
+        if self.is_variant_content {
+            return match expr {
+                Expr::Call(ExprCall { args, .. }) if args.len() == 1 => self.child(&args[0])?.deserialize_any(visitor),
+                Expr::Call(ExprCall { args, .. }) => visitor.visit_seq(RsonSeqAccessor::new(self, args.iter())),
+                Expr::Struct(struct_expr) => {
+                    let fields = self.resolve_struct_fields(struct_expr, None)?;
+                    visitor.visit_map(RsonFieldMapAccessor::new(self, "", fields))
+                },
+                _ => Err(RsonDeError::unexpected("enum variant", expr)),
+            };
+        }
+
         if let Some(value) = float_const(expr) {
             return visitor.visit_f64(value);
         }
 
         match number_lit(expr) {
             Some((false, Lit::Int(_))) => {
-                return match parse_int(expr, "u64") {
+                return match parse_any_int(expr, "u64") {
                     Ok(value) => visitor.visit_u64(value),
-                    Err(_) => visitor.visit_u128(parse_int(expr, "u128")?),
+                    Err(_) => visitor.visit_u128(parse_any_int(expr, "u128")?),
                 };
             },
             Some((true, Lit::Int(_))) => {
-                return match parse_int(expr, "i64") {
+                return match parse_any_int(expr, "i64") {
                     Ok(value) => visitor.visit_i64(value),
-                    Err(_) => visitor.visit_i128(parse_int(expr, "i128")?),
+                    Err(_) => visitor.visit_i128(parse_any_int(expr, "i128")?),
                 };
             },
-            Some((_, Lit::Float(_))) => return visitor.visit_f64(parse_float(expr, "f64")?),
+            Some((negative, Lit::Float(lit))) => {
+                return visitor.visit_f64(parse_number(negative, lit.base10_digits(), "f64", expr)?);
+            },
             _ => (),
         }
 
@@ -282,28 +449,36 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
                 Lit::Byte(lit) => visitor.visit_u8(lit.value()),
                 _ => Err(RsonDeError::unexpected("value", expr)),
             },
-            Expr::Array(array) => visitor.visit_seq(RsonSeqAccessor::new(self.parser, array.elems.iter())),
+            Expr::Array(array) => visitor.visit_seq(RsonSeqAccessor::new(self, array.elems.iter())),
             Expr::Tuple(tuple) if tuple.elems.is_empty() => visitor.visit_unit(),
-            Expr::Tuple(tuple) => visitor.visit_seq(RsonSeqAccessor::new(self.parser, tuple.elems.iter())),
+            Expr::Tuple(tuple) => visitor.visit_seq(RsonSeqAccessor::new(self, tuple.elems.iter())),
             Expr::Macro(r#macro) if is_map_macro(&r#macro.mac) => self.deserialize_map(visitor),
+            Expr::Range(range) => self.visit_range("", range, visitor),
+            Expr::Struct(struct_expr) if struct_expr.path.segments.len() > 1 => {
+                self.visit_variant_map(expr, &struct_expr.path, visitor)
+            },
             Expr::Struct(struct_expr) => {
                 let fields = self.resolve_struct_fields(struct_expr, None)?;
-                visitor.visit_map(RsonFieldMapAccessor::new(self.parser, fields))
+                visitor.visit_map(RsonFieldMapAccessor::new(self, "", fields))
             },
-            Expr::Call(ExprCall { args, .. }) => {
-                if let Some(args) = expected_func_call_args(expr, "Some", 1) {
-                    visitor.visit_some(self.duplicate_for_expr(args[0]))
+            Expr::Call(ExprCall { func, args, .. }) => {
+                if let Some(arg) = some_call_arg(expr) {
+                    visitor.visit_some(self.child(arg)?)
+                } else if let Expr::Path(ExprPath { path, .. }) = func.as_ref()
+                    && path.segments.len() > 1
+                {
+                    self.visit_variant_map(expr, path, visitor)
                 } else if args.len() == 1 {
-                    self.duplicate_for_expr(&args[0]).deserialize_any(visitor)
+                    self.child(&args[0])?.deserialize_any(visitor)
                 } else {
-                    visitor.visit_seq(RsonSeqAccessor::new(self.parser, args.iter()))
+                    visitor.visit_seq(RsonSeqAccessor::new(self, args.iter()))
                 }
             },
             Expr::Path(ExprPath { path, .. }) => {
                 if is_expr_path_none(expr) {
                     visitor.visit_none()
                 } else if let Some(segment) = path.segments.last() {
-                    visitor.visit_string(segment.ident.to_string())
+                    visitor.visit_string(ident_name(&segment.ident))
                 } else {
                     Err(RsonDeError::unexpected("value", expr))
                 }
@@ -404,11 +579,10 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
         if is_expr_path_none(expr) {
             visitor.visit_none()
         } else {
-            if let Some(args) = expected_func_call_args(expr, "Some", 1) {
-                expr = args[0];
+            if let Some(arg) = some_call_arg(expr) {
+                expr = arg;
             }
-            let deserializer = self.duplicate_for_expr(expr);
-            visitor.visit_some(deserializer)
+            visitor.visit_some(self.child(expr)?)
         }
     }
 
@@ -429,7 +603,9 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
     {
         let expr = self.resolve_current_expr()?;
         match expr {
-            Expr::Path(ExprPath { path, .. }) if path.get_ident().map(|ident| ident == name).unwrap_or(false) => {
+            Expr::Path(ExprPath { path, .. })
+                if path.get_ident().map(|ident| ident_is(ident, name)).unwrap_or(false) =>
+            {
                 visitor.visit_unit()
             },
             _ => Err(RsonDeError::unexpected(format!("unit struct `{name}`"), expr)),
@@ -442,9 +618,7 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
     {
         let expr = self.resolve_current_expr()?;
         if let Some(args) = expected_func_call_args(expr, name, 1) {
-            let deserializer = self.duplicate_for_expr(args[0]);
-
-            visitor.visit_newtype_struct(deserializer)
+            visitor.visit_newtype_struct(self.child(args[0])?)
         } else {
             Err(mismatch(format!("newtype struct `{name}`"), expr))
         }
@@ -456,7 +630,7 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
     {
         let expr = self.resolve_current_expr()?;
         match expr {
-            Expr::Array(array) => visitor.visit_seq(RsonSeqAccessor::new(self.parser, array.elems.iter())),
+            Expr::Array(array) => visitor.visit_seq(RsonSeqAccessor::new(self, array.elems.iter())),
             _ => Err(mismatch("array", expr)),
         }
     }
@@ -475,7 +649,7 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
         if elems.len() != len {
             return Err(RsonDeError::unexpected(format!("tuple of {len} elements"), expr));
         }
-        visitor.visit_seq(RsonSeqAccessor::new(self.parser, elems.iter()))
+        visitor.visit_seq(RsonSeqAccessor::new(self, elems.iter()))
     }
 
     fn deserialize_tuple_struct<V>(
@@ -490,7 +664,7 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
     {
         let expr = self.resolve_current_expr()?;
         if let Some(args) = expected_func_call_args(expr, name, len) {
-            visitor.visit_seq(RsonSeqAccessor::new(self.parser, args))
+            visitor.visit_seq(RsonSeqAccessor::new(self, args))
         } else if name.is_empty() {
             Err(mismatch(format!("tuple variant of {len} elements"), expr))
         } else {
@@ -508,13 +682,13 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
                 let entries = parse_map_macro(&r#macro.mac)?;
                 let entries = entries.iter().map(|(key, value)| (key, value));
 
-                visitor.visit_map(RsonMapAccessor::new(self.parser, entries))
+                visitor.visit_map(RsonMapAccessor::new(self, entries))
             },
-            Expr::Tuple(tuple) => visitor.visit_map(RsonMapAccessor::from_pairs(self.parser, tuple.elems.iter())?),
-            Expr::Array(array) => visitor.visit_map(RsonMapAccessor::from_pairs(self.parser, array.elems.iter())?),
+            Expr::Tuple(tuple) => visitor.visit_map(RsonMapAccessor::from_pairs(self, tuple.elems.iter())?),
+            Expr::Array(array) => visitor.visit_map(RsonMapAccessor::from_pairs(self, array.elems.iter())?),
             Expr::Struct(struct_expr) => {
                 let fields = self.resolve_struct_fields(struct_expr, None)?;
-                visitor.visit_map(RsonFieldMapAccessor::new(self.parser, fields))
+                visitor.visit_map(RsonFieldMapAccessor::new(self, "", fields))
             },
             _ => Err(mismatch("map", expr)),
         }
@@ -537,15 +711,18 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
                         && !struct_expr
                             .path
                             .get_ident()
-                            .map(|ident| ident == name)
+                            .map(|ident| ident_is(ident, name))
                             .unwrap_or(false)
                 {
                     return Err(RsonDeError::unexpected(format!("struct `{name}`"), expr));
                 }
 
                 let found_fields = self.resolve_struct_fields(struct_expr, Some(fields))?;
-                visitor.visit_map(RsonFieldMapAccessor::new(self.parser, found_fields))
+                visitor
+                    .visit_map(RsonFieldMapAccessor::new(self, name, found_fields))
+                    .map_err(|err| if err.span.is_none() { err.with_outer(name) } else { err })
             },
+            Expr::Range(range) => self.visit_range(name, range, visitor),
             _ if name.is_empty() => Err(mismatch("struct variant", expr)),
             _ => Err(mismatch(format!("struct `{name}`"), expr)),
         }
@@ -565,15 +742,13 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
         let visit_enum = |visitor: V, path: Option<&Path>| {
             if let Some(path) = path
                 && path.segments.len() > 1
+                && !ident_is(&path.segments[path.segments.len() - 2].ident, name)
             {
-                let enum_name = path.segments[path.segments.len() - 2].ident.to_string();
-                if enum_name != name {
-                    return Err(RsonDeError::unexpected(format!("enum `{name}`"), expr));
-                }
+                return Err(RsonDeError::unexpected(format!("enum `{name}`"), expr));
             }
 
             let deserializer = self.duplicate_for_expr(expr);
-            visitor.visit_enum(RsonEnumAccessor::new(deserializer))
+            visitor.visit_enum(RsonEnumAccessor::new(deserializer, name))
         };
 
         match expr {
@@ -601,7 +776,7 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
     {
         let visit_path = |visitor: V, path: &Path| {
             if !path.segments.is_empty() {
-                let name = path.segments[path.segments.len() - 1].ident.to_string();
+                let name = ident_name(&path.segments[path.segments.len() - 1].ident);
                 Some(visitor.visit_str(name.as_str()))
             } else {
                 None

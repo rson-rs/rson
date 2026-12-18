@@ -258,7 +258,7 @@ fn unknown_and_ignored_fields() {
 
     assert_eq!(
         message::<Strict>("Strict { a: 1, c: 2 }"),
-        "1:16: unknown field `c`, expected `a`"
+        "1:16: Unknown field `c` in struct `Strict`, expected `a`"
     );
     assert_eq!(
         from_str::<Lenient>("Lenient { a: 1, c: Whatever { x: [1, 2] } }").unwrap(),

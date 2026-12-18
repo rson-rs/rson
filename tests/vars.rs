@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use rson_rs::de::error::RsonDeError;
+use rson_rs::de::error::RsonDeErrorKind;
 use rson_rs::{de, ser};
 use serde_derive::{Deserialize, Serialize};
 
@@ -174,7 +174,7 @@ fn struct_update_with_defaults() {
     assert_eq!(de::from_str::<User>("User { .. }").unwrap(), User::default());
 
     let err = de::from_str::<Point>("Point { x: 1, .. }").unwrap_err();
-    assert_eq!(err.to_string(), "1:1: missing field `y`");
+    assert_eq!(err.to_string(), "1:1: Missing field `y` in struct `Point`");
 
     let err = de::from_str::<Point>("let n = 5; Point { x: 1, ..n }").unwrap_err();
     assert_eq!(err.to_string(), "1:9: Expected struct, found `5`");
@@ -196,14 +196,14 @@ fn deserialize_variables() {
     );
     assert_eq!(deserial.deserialize_var::<Vec<u64>>("zips").unwrap(), [10001, 10002]);
 
-    assert!(matches!(
-        deserial.deserialize_var::<u8>("unknown"),
-        Err(RsonDeError::VarNotFound(name)) if name == "unknown"
-    ));
-    assert!(matches!(
-        deserial.deserialize::<u8>(),
-        Err(RsonDeError::ReturnExprNotFound)
-    ));
+    assert_eq!(
+        deserial.deserialize_var::<u8>("unknown").unwrap_err().kind,
+        RsonDeErrorKind::VarNotFound("unknown".to_string())
+    );
+    assert_eq!(
+        deserial.deserialize::<u8>().unwrap_err().kind,
+        RsonDeErrorKind::ReturnExprNotFound
+    );
     assert_eq!(
         deserial.deserialize_var::<u8>("city").unwrap_err().to_string(),
         "2:20: Expected u8, found `\"Rustville\"`"
@@ -294,21 +294,21 @@ fn substitute_nested_locations() {
             ])
             .to_string(&shapes)
             .unwrap(),
-        "[Dot(origin),Line(origin,Point{x:3,y:origin.y}),Circle{center:end,radius}]"
+        "[Shape::Dot(origin),Shape::Line(origin,Point{x:3,y:origin.y}),Shape::Circle{center:end,radius}]"
     );
     assert_eq!(
         ser::compact()
             .with_vars([(vec!["0", "0", "x"], "x")])
             .to_string(&shapes[..1])
             .unwrap(),
-        "[Dot(Point{x,y:0})]"
+        "[Shape::Dot(Point{x,y:0})]"
     );
     assert_eq!(
         ser::compact()
             .with_vars([(vec!["1"], "line")])
             .to_string(&shapes)
             .unwrap(),
-        "[Dot(Point{x:0,y:0}),line,Circle{center:Point{x:3,y:0},radius:5}]"
+        "[Shape::Dot(Point{x:0,y:0}),line,Shape::Circle{center:Point{x:3,y:0},radius:5}]"
     );
     assert_eq!(
         ser::compact()

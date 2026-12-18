@@ -92,10 +92,13 @@ fn option() {
 
 #[test]
 fn enums() {
-    assert_eq!(to_string_compact(&MyEnum::A).unwrap(), "A");
-    assert_eq!(to_string_compact(&MyEnum::B(true)).unwrap(), "B(true)");
-    assert_eq!(to_string_compact(&MyEnum::C(true, 3.5)).unwrap(), "C(true,3.5)");
-    assert_eq!(to_string_compact(&MyEnum::D { a: 2, b: 3 }).unwrap(), "D{a:2,b:3}");
+    assert_eq!(to_string_compact(&MyEnum::A).unwrap(), "MyEnum::A");
+    assert_eq!(to_string_compact(&MyEnum::B(true)).unwrap(), "MyEnum::B(true)");
+    assert_eq!(to_string_compact(&MyEnum::C(true, 3.5)).unwrap(), "MyEnum::C(true,3.5)");
+    assert_eq!(
+        to_string_compact(&MyEnum::D { a: 2, b: 3 }).unwrap(),
+        "MyEnum::D{a:2,b:3}"
+    );
 
     assert_eq!(to_string_pretty(&MyEnum::A).unwrap(), "MyEnum::A");
     assert_eq!(to_string_pretty(&MyEnum::B(true)).unwrap(), "MyEnum::B(true)");
@@ -167,7 +170,7 @@ fn primitives() {
 fn nested_compact() {
     assert_eq!(
         to_string_compact(&nested()).unwrap(),
-        "Nested{list:[1,None],inner:MyStruct{x:1.0,y:2.5},variant:B(true),empty:[]}"
+        "Nested{list:[1,None],inner:MyStruct{x:1.0,y:2.5},variant:MyEnum::B(true),empty:[]}"
     );
 }
 
@@ -224,7 +227,7 @@ fn writer() {
 
     let mut serializer = RsonSerializer::new(Vec::new());
     MyEnum::A.serialize(&mut serializer).unwrap();
-    assert_eq!(serializer.into_inner(), b"A");
+    assert_eq!(serializer.into_inner(), b"MyEnum::A");
 
     let mut serializer = RsonSerializer::pretty(Vec::new());
     vec![1u8].serialize(&mut serializer).unwrap();
