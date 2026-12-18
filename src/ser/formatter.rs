@@ -1,5 +1,10 @@
+//! Output formatting: the [`Formatter`] trait, [`CompactFormatter`] and [`PrettyFormatter`].
+
 use std::io;
 
+/// Decides how the pieces of a document are written: punctuation, whitespace, number formats.
+///
+/// All methods have a default implementation that writes the compact form.
 pub trait Formatter {
     #[inline]
     fn begin_let<W>(&mut self, writer: &mut W, var_name: &str) -> io::Result<()>
@@ -336,6 +341,7 @@ pub trait Formatter {
     }
 }
 
+/// Writes without whitespace.
 #[derive(Clone, Copy, Debug)]
 pub struct CompactFormatter;
 
@@ -343,6 +349,16 @@ impl Formatter for CompactFormatter {}
 
 const MAX_TRACKED_DEPTH: usize = 128;
 
+/// Writes one item per line, indented.
+///
+/// ```
+/// use rson_rs::ser::{self, formatter::PrettyFormatter};
+///
+/// let formatter = PrettyFormatter::with_indent(b"  ").with_compact_tuples(true);
+/// let output = ser::builder(formatter).to_string(&vec![(1, 2), (3, 4)])?;
+/// assert_eq!(output, "[\n  (1, 2),\n  (3, 4),\n]");
+/// # Ok::<(), rson_rs::RsonSerError>(())
+/// ```
 #[derive(Clone, Copy, Debug)]
 pub struct PrettyFormatter<'a> {
     current_indent: usize,
@@ -368,10 +384,12 @@ impl<'a> Default for PrettyFormatter<'a> {
 }
 
 impl<'a> PrettyFormatter<'a> {
+    /// Creates a formatter that indents with four spaces.
     pub fn new() -> Self {
         PrettyFormatter::with_indent(b"    ")
     }
 
+    /// Creates a formatter that indents with the given bytes, which must be whitespace.
     pub fn with_indent(indent: &'a [u8]) -> Self {
         PrettyFormatter {
             current_indent: 0,
@@ -391,41 +409,51 @@ impl<'a> PrettyFormatter<'a> {
         }
     }
 
+    /// Writes `Some(value)` instead of just `value`. Off by default.
     pub fn with_explicit_some(mut self, explicit_some: bool) -> Self {
         self.explicit_some = explicit_some;
         self
     }
 
+    /// Writes `Enum::Variant` instead of just `Variant`. On by default.
+    ///
+    /// Without the enum name, variants inside untagged, tagged and flattened types cannot be read back.
     pub fn with_full_enum_variant_name(mut self, full_enum_variant_name: bool) -> Self {
         self.full_enum_variant_name = full_enum_variant_name;
         self
     }
 
+    /// Writes a comma after the last item of a multi-line container. On by default.
     pub fn with_use_trailing_comma(mut self, use_trailing_comma: bool) -> Self {
         self.use_trailing_comma = use_trailing_comma;
         self
     }
 
+    /// Writes sequences on one line: `[1, 2, 3]`. Off by default.
     pub fn with_compact_arrays(mut self, compact_arrays: bool) -> Self {
         self.compact_arrays = compact_arrays;
         self
     }
 
+    /// Writes tuples, tuple structs and tuple variants on one line: `(1, 2)`. Off by default.
     pub fn with_compact_tuples(mut self, compact_tuples: bool) -> Self {
         self.compact_tuples = compact_tuples;
         self
     }
 
+    /// Writes structs and struct variants on one line: `Point { x: 1, y: 2 }`. Off by default.
     pub fn with_compact_structs(mut self, compact_structs: bool) -> Self {
         self.compact_structs = compact_structs;
         self
     }
 
+    /// Writes maps on one line: `map! { 1: 2 }`. Off by default.
     pub fn with_compact_maps(mut self, compact_maps: bool) -> Self {
         self.compact_maps = compact_maps;
         self
     }
 
+    /// Writes containers nested deeper than `depth_limit` on one line. The outermost container has depth 1.
     pub fn with_depth_limit(mut self, depth_limit: usize) -> Self {
         self.depth_limit = Some(depth_limit);
         self

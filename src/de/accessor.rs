@@ -1,3 +1,5 @@
+//! The serde access types used by [`RsonDeserializer`].
+
 use serde::Deserializer;
 use serde::de::value::StringDeserializer;
 use serde::de::{DeserializeSeed, EnumAccess, IntoDeserializer, MapAccess, SeqAccess, VariantAccess};
@@ -7,6 +9,7 @@ use super::RsonDeserializer;
 use super::error::{RsonDeError, RsonDeResult};
 use super::parser::ident_name;
 
+/// Access to the elements of an array, tuple or call.
 pub struct RsonSeqAccessor<'a> {
     deserializer: RsonDeserializer<'a>,
     elems: Vec<&'a Expr>,
@@ -44,6 +47,7 @@ impl<'a, 'de> SeqAccess<'de> for RsonSeqAccessor<'a> {
     }
 }
 
+/// Access to the entries of a map.
 pub struct RsonMapAccessor<'a> {
     deserializer: RsonDeserializer<'a>,
     elems: Vec<(&'a Expr, &'a Expr)>,
@@ -108,6 +112,7 @@ impl<'a, 'de> MapAccess<'de> for RsonMapAccessor<'a> {
     }
 }
 
+/// Access to the fields of a struct as a map with string keys.
 pub struct RsonFieldMapAccessor<'a> {
     deserializer: RsonDeserializer<'a>,
     struct_name: &'a str,
@@ -163,6 +168,7 @@ impl<'a, 'de> MapAccess<'de> for RsonFieldMapAccessor<'a> {
     }
 }
 
+/// An enum variant presented as a map with one entry, from the variant name to its content.
 pub struct RsonVariantMapAccessor<'a> {
     deserializer: RsonDeserializer<'a>,
     variant: Option<String>,
@@ -204,6 +210,7 @@ impl<'a, 'de> MapAccess<'de> for RsonVariantMapAccessor<'a> {
     }
 }
 
+/// Access to the variant of an enum.
 pub struct RsonEnumAccessor<'a> {
     deserializer: RsonDeserializer<'a>,
     enum_name: &'a str,

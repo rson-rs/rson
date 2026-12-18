@@ -1,3 +1,5 @@
+//! Parsing of documents and resolution of variables.
+
 use std::collections::{HashMap, HashSet};
 use std::ptr;
 use std::str::FromStr;
@@ -17,9 +19,12 @@ const NESTING_KEYWORDS: &[&str] = &[
     "loop", "match", "move", "mut", "ref", "return", "static", "unsafe", "while", "yield",
 ];
 
+/// A parsed document: its variables and its trailing expression.
 #[derive(Debug, Default, Clone)]
 pub struct RsonParser {
+    /// The expressions of the `let` statements by variable name.
     pub vars: HashMap<String, Box<Expr>>,
+    /// The trailing expression, the value of the document.
     pub return_expr: Option<Expr>,
 }
 
@@ -32,6 +37,7 @@ impl FromStr for RsonParser {
 }
 
 impl RsonParser {
+    /// Parses a document, checking its nesting depth against the options.
     pub fn parse(input: &str, options: &Options) -> RsonDeResult<Self> {
         let tokens = TokenStream::from_str(input).map_err(syn::Error::from)?;
         if let Some(limit) = options.recursion_limit {
@@ -43,6 +49,7 @@ impl RsonParser {
         Self::new(statements)
     }
 
+    /// Builds a document from parsed Rust statements.
     pub fn new(mut statements: Vec<Stmt>) -> RsonDeResult<Self> {
         let return_expr = match statements.pop() {
             Some(Stmt::Expr(expr, None)) => Some(expr),
@@ -80,15 +87,18 @@ impl RsonParser {
         Ok(Self { vars, return_expr })
     }
 
+    /// Whether the document has neither variables nor a trailing expression.
     pub fn is_empty(&self) -> bool {
         let Self { vars, return_expr } = self;
         vars.is_empty() && return_expr.is_none()
     }
 
+    /// The expression of a variable.
     pub fn get_var_expr(&self, var_name: impl AsRef<str>) -> Option<&Expr> {
         self.vars.get(var_name.as_ref()).map(AsRef::as_ref)
     }
 
+    /// Follows variables, field accesses and parentheses to the expression that holds the value.
     pub fn resolve_expr<'a>(&'a self, mut expr: &'a Expr) -> RsonDeResult<&'a Expr> {
         for _ in 0..MAX_RESOLVE_DEPTH {
             let resolved = match expr {
@@ -108,6 +118,7 @@ impl RsonParser {
         Err(RsonDeError::exceeded_recursion_limit(expr))
     }
 
+    /// Finds the expression of `base.member`.
     pub fn find_field_init_expr<'a>(&'a self, base: &'a Expr, member: &Member) -> RsonDeResult<&'a Expr> {
         let mut state = FindInitState::default();
         self.find_field_init_expr_inner(base, member, &mut state, false)
@@ -174,6 +185,7 @@ impl RsonParser {
         })
     }
 
+    /// Finds the expression of the variable named by `path`; returns `source` if there is no such variable.
     pub fn find_var_init_expr<'a>(&'a self, source: &'a Expr, path: &syn::Path) -> RsonDeResult<&'a Expr> {
         let mut state = FindInitState::default();
         self.find_var_init_expr_inner(source, path, &mut state, false)
@@ -214,6 +226,7 @@ impl RsonParser {
     }
 }
 
+/// The state of one variable resolution: visited names and depth.
 #[derive(Debug, Default)]
 pub struct FindInitState {
     pub watched_names: HashSet<String>,
@@ -230,6 +243,7 @@ impl FindInitState {
     }
 }
 
+/// Whether the expression is `None`.
 pub fn is_expr_path_none(expr: &Expr) -> bool {
     if let Expr::Path(ExprPath { path, .. }) = expr {
         path.get_ident().map(|ident| ident == "None").unwrap_or(false)
@@ -238,6 +252,7 @@ pub fn is_expr_path_none(expr: &Expr) -> bool {
     }
 }
 
+/// The name of an identifier without the `r#` prefix.
 pub fn ident_name(ident: &Ident) -> String {
     let name = ident.to_string();
     match name.strip_prefix("r#") {
@@ -246,10 +261,14 @@ pub fn ident_name(ident: &Ident) -> String {
     }
 }
 
+/// Whether an identifier, raw or not, is `name`.
 pub fn ident_is(ident: &Ident, name: &str) -> bool {
     ident == name || ident_name(ident) == name
 }
 
+/// The arguments of `name(...)` if the expression is such a call with `args_count` arguments.
+///
+/// An empty `name` matches any callee.
 pub fn expected_func_call_args(expr: &Expr, name: impl AsRef<str>, args_count: usize) -> Option<Vec<&Expr>> {
     if let Expr::Call(ExprCall { func, args, .. }) = expr
         && let Expr::Path(ExprPath { path, .. }) = func.as_ref()
@@ -269,6 +288,7 @@ pub fn expected_func_call_args(expr: &Expr, name: impl AsRef<str>, args_count: u
     None
 }
 
+/// The argument of `Some(...)`.
 pub fn some_call_arg(expr: &Expr) -> Option<&Expr> {
     if let Expr::Call(ExprCall { func, args, .. }) = expr
         && let Expr::Path(ExprPath { path, .. }) = func.as_ref()
@@ -324,10 +344,12 @@ fn check_nesting(tokens: TokenStream, limit: usize) -> Result<usize, Span> {
     Ok(max_depth)
 }
 
+/// Whether the macro is `map!`.
 pub fn is_map_macro(mac: &Macro) -> bool {
     mac.path.get_ident().map(|ident| ident == "map").unwrap_or(false)
 }
 
+/// Parses the `key: value` entries of a `map!` macro.
 pub fn parse_map_macro(mac: &Macro) -> RsonDeResult<Vec<(Expr, Expr)>> {
     let entries = mac.parse_body_with(Punctuated::<MapEntry, Token![,]>::parse_terminated)?;
     Ok(entries.into_iter().map(|entry| (entry.key, entry.value)).collect())

@@ -1,3 +1,5 @@
+//! Deserialization: the entry points, [`RsonDeBuilder`] and [`RsonDeserializer`].
+
 use std::fmt::Display;
 use std::io;
 use std::str::FromStr;
@@ -26,26 +28,48 @@ pub mod parser;
 
 const MAX_STRUCT_REST_DEPTH: usize = 128;
 
+/// Deserializes a value from a string.
+///
+/// ```
+/// let point: (i32, i32) = rson_rs::from_str("(1, -2)")?;
+/// assert_eq!(point, (1, -2));
+/// # Ok::<(), rson_rs::RsonDeError>(())
+/// ```
 pub fn from_str<'de, T: Deserialize<'de>>(input: &str) -> RsonDeResult<T> {
     Options::default().from_str(input)
 }
 
+/// Deserializes a value from a string with a [`DeserializeSeed`].
 pub fn from_str_seed<'de, S: DeserializeSeed<'de>>(input: &str, seed: S) -> RsonDeResult<S::Value> {
     Options::default().from_str_seed(input, seed)
 }
 
+/// Deserializes a value from UTF-8 bytes.
 pub fn from_bytes<'de, T: Deserialize<'de>>(input: &[u8]) -> RsonDeResult<T> {
     Options::default().from_bytes(input)
 }
 
+/// Reads the whole input and deserializes a value from it.
 pub fn from_reader<R: io::Read, T: DeserializeOwned>(reader: R) -> RsonDeResult<T> {
     Options::default().from_reader(reader)
 }
 
+/// Creates a [`RsonDeBuilder`].
 pub fn builder() -> RsonDeBuilder {
     RsonDeBuilder::default()
 }
 
+/// A parsed document, from which the value and the variables can be deserialized any number of times.
+///
+/// ```
+/// let document = rson_rs::de::builder().from_str("let size = (640, 480); [size.0, size.1]")?;
+///
+/// let size: (u32, u32) = document.deserialize_var("size")?;
+/// let list: Vec<u32> = document.deserialize()?;
+/// assert_eq!(size, (640, 480));
+/// assert_eq!(list, [640, 480]);
+/// # Ok::<(), rson_rs::RsonDeError>(())
+/// ```
 #[derive(Debug, Default, Clone)]
 pub struct RsonDeBuilder {
     parser: RsonParser,
@@ -53,6 +77,7 @@ pub struct RsonDeBuilder {
 }
 
 impl RsonDeBuilder {
+    /// Creates a builder from an already parsed document.
     pub fn new(parser: RsonParser) -> Self {
         Self {
             parser,
@@ -60,26 +85,31 @@ impl RsonDeBuilder {
         }
     }
 
+    /// Replaces the parsed document.
     pub fn with_parser(mut self, parser: RsonParser) -> Self {
         self.parser = parser;
         self
     }
 
+    /// Sets the options used by the following [`from_str`](Self::from_str) and `deserialize*` calls.
     pub fn with_options(mut self, options: Options) -> Self {
         self.options = options;
         self
     }
 
+    /// Parses a document.
     pub fn from_str(mut self, input: impl AsRef<str>) -> RsonDeResult<Self> {
         let parser = RsonParser::parse(input.as_ref(), &self.options)?;
         self.parser = parser;
         Ok(self)
     }
 
+    /// Deserializes the value of the document, its trailing expression.
     pub fn deserialize<'de, T: Deserialize<'de>>(&self) -> RsonDeResult<T> {
         self.deserialize_seed(std::marker::PhantomData)
     }
 
+    /// Deserializes the value of the document with a [`DeserializeSeed`].
     pub fn deserialize_seed<'de, S: DeserializeSeed<'de>>(&self, seed: S) -> RsonDeResult<S::Value> {
         let deserializer = RsonDeserializer::new(&self.parser)?.with_recursion_limit(self.options.recursion_limit);
         self.options
@@ -87,6 +117,7 @@ impl RsonDeBuilder {
             .map_err(|err| err.at(deserializer.current_expr))
     }
 
+    /// Deserializes the value of a variable defined with `let`.
     pub fn deserialize_var<'de, T: Deserialize<'de>>(&self, var_name: impl AsRef<str>) -> RsonDeResult<T> {
         let var_name = var_name.as_ref();
         let expr = self
@@ -102,6 +133,7 @@ impl RsonDeBuilder {
     }
 }
 
+/// The [`serde::Deserializer`] for one expression of a parsed document.
 #[derive(Clone, Copy)]
 pub struct RsonDeserializer<'a> {
     parser: &'a RsonParser,
@@ -111,6 +143,7 @@ pub struct RsonDeserializer<'a> {
 }
 
 impl<'a> RsonDeserializer<'a> {
+    /// Creates a deserializer for the value of the document.
     pub fn new(parser: &'a RsonParser) -> RsonDeResult<Self> {
         if parser.is_empty() {
             return Err(RsonDeErrorKind::NoStatements.into());
@@ -123,6 +156,7 @@ impl<'a> RsonDeserializer<'a> {
         Ok(Self::new_with_expr(parser, current_expr))
     }
 
+    /// Creates a deserializer for an expression of the document.
     pub fn new_with_expr(parser: &'a RsonParser, expr: &'a Expr) -> Self {
         Self {
             parser,
@@ -132,11 +166,13 @@ impl<'a> RsonDeserializer<'a> {
         }
     }
 
+    /// Sets how many levels of nested values may still be entered.
     pub fn with_recursion_limit(mut self, recursion_limit: Option<usize>) -> Self {
         self.recursion_left = recursion_limit;
         self
     }
 
+    /// Creates a deserializer for another expression at the same nesting level.
     pub fn duplicate_for_expr(&self, expr: &'a Expr) -> Self {
         Self {
             current_expr: expr,
@@ -145,6 +181,7 @@ impl<'a> RsonDeserializer<'a> {
         }
     }
 
+    /// Creates a deserializer for a nested expression, one level deeper.
     pub fn child(&self, expr: &'a Expr) -> RsonDeResult<Self> {
         let recursion_left = match self.recursion_left {
             Some(0) => return Err(RsonDeError::exceeded_recursion_limit(expr)),
@@ -163,14 +200,19 @@ impl<'a> RsonDeserializer<'a> {
         self
     }
 
+    /// Follows variables, field accesses and parentheses to the expression that holds the value.
     pub fn resolve_expr(&self, expr: &'a Expr) -> RsonDeResult<&'a Expr> {
         self.parser.resolve_expr(expr)
     }
 
+    /// Resolves the expression of this deserializer, see [`resolve_expr`](Self::resolve_expr).
     pub fn resolve_current_expr(&self) -> RsonDeResult<&'a Expr> {
         self.resolve_expr(self.current_expr)
     }
 
+    /// Collects the fields of a struct expression, including those taken from `..rest`.
+    ///
+    /// With `expected_fields`, only those fields are taken from the rest.
     pub fn resolve_struct_fields(
         &self,
         struct_expr: &'a ExprStruct,

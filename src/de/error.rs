@@ -1,3 +1,5 @@
+//! Deserialization errors.
+
 use std::str::Utf8Error;
 use std::{fmt, io};
 
@@ -6,10 +8,12 @@ use syn::spanned::Spanned;
 use syn::{Expr, Ident, Stmt};
 use thiserror::Error;
 
+/// The result of deserialization.
 pub type RsonDeResult<T> = Result<T, RsonDeError>;
 
 const MAX_SNIPPET_LEN: usize = 40;
 
+/// A position in a document. Lines and columns start at 1; columns count characters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Position {
     pub line: usize,
@@ -17,6 +21,7 @@ pub struct Position {
 }
 
 impl Position {
+    /// The position where a syntax node starts.
     pub fn of(node: &impl Spanned) -> Self {
         Span::of(node).start
     }
@@ -37,6 +42,7 @@ impl fmt::Display for Position {
     }
 }
 
+/// A region of a document. `end` is the position right after the last character.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span {
     pub start: Position,
@@ -44,6 +50,7 @@ pub struct Span {
 }
 
 impl Span {
+    /// The region covered by a syntax node.
     pub fn of(node: &impl Spanned) -> Self {
         node.span().into()
     }
@@ -64,63 +71,85 @@ impl fmt::Display for Span {
     }
 }
 
+/// A deserialization error: what went wrong and where.
+///
+/// It is displayed as `line:column: message`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RsonDeError {
     pub kind: RsonDeErrorKind,
+    /// The part of the document the error refers to, if it refers to one.
     pub span: Option<Span>,
 }
 
+/// The kind of a [`RsonDeError`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum RsonDeErrorKind {
+    /// Reading the input failed.
     #[error("IO error: {0}")]
     Io(String),
 
+    /// The input is not valid UTF-8.
     #[error("Invalid UTF-8: {0}")]
     Utf8(Utf8Error),
 
+    /// The document is empty.
     #[error("Input has no statements")]
     NoStatements,
 
+    /// The document has no trailing expression, only variables.
     #[error("Failed to find return expression")]
     ReturnExprNotFound,
 
+    /// The variable requested with `deserialize_var` is not defined.
     #[error("Failed to find variable `{0}`")]
     VarNotFound(String),
 
+    /// An identifier is used as a value but no variable of that name is defined.
     #[error("Unknown variable `{0}`")]
     UnknownVar(String),
 
+    /// A variable is defined more than once.
     #[error("Variable `{0}` is already defined")]
     DuplicateVar(String),
 
+    /// The definition of a variable depends on the variable itself.
     #[error("Variable `{0}` is defined recursively")]
     RecursiveVar(String),
 
+    /// A statement other than `let name = value;`.
     #[error("Unsupported statement `{0}`")]
     UnsupportedStmt(String),
 
+    /// The value does not fit the type being deserialized.
     #[error("Expected {expected}, found `{found}`")]
     UnexpectedExpr { expected: String, found: String },
 
+    /// A field access (`base.field`) names a field that the value does not have.
     #[error("No field `{field}` in `{base}`")]
     NoField { field: String, base: String },
 
+    /// A number is out of range for its type.
     #[error("Invalid {ty} value: {message}")]
     InvalidNumber { ty: String, message: String },
 
+    /// The input is not valid syntax.
     #[error("{0}")]
     Syntax(String),
 
+    /// The data is nested deeper than [`Options::recursion_limit`](crate::Options::recursion_limit).
     #[error("Exceeded recursion limit")]
     ExceededRecursionLimit,
 
+    /// Any other error reported by a `Deserialize` implementation.
     #[error("{0}")]
     Message(String),
 
+    /// A sequence has the wrong number of elements.
     #[error("Invalid length {found}, expected {expected}")]
     InvalidLength { expected: String, found: usize },
 
+    /// The enum has no such variant.
     #[error("Unknown variant `{found}`{}, {}", Outer("enum", .outer), OneOf(.expected, "variants"))]
     UnknownVariant {
         found: String,
@@ -128,6 +157,7 @@ pub enum RsonDeErrorKind {
         outer: Option<String>,
     },
 
+    /// The struct has no such field and denies unknown fields.
     #[error("Unknown field `{found}`{}, {}", Outer("struct", .outer), OneOf(.expected, "fields"))]
     UnknownField {
         found: String,
@@ -135,34 +165,42 @@ pub enum RsonDeErrorKind {
         outer: Option<String>,
     },
 
+    /// A field without a default is missing.
     #[error("Missing field `{field}`{}", Outer("struct", .outer))]
     MissingField { field: &'static str, outer: Option<String> },
 
+    /// A field is given more than once.
     #[error("Duplicate field `{field}`{}", Outer("struct", .outer))]
     DuplicateField { field: &'static str, outer: Option<String> },
 }
 
 impl RsonDeError {
+    /// Creates an error.
     pub fn new(kind: RsonDeErrorKind, span: Option<Span>) -> Self {
         Self { kind, span }
     }
 
+    /// Creates an error that refers to a syntax node.
     pub fn spanned(kind: RsonDeErrorKind, node: &impl Spanned) -> Self {
         Self::new(kind, Some(Span::of(node)))
     }
 
+    /// Creates an [`UnknownVar`](RsonDeErrorKind::UnknownVar) error.
     pub fn unknown_var(ident: &Ident) -> Self {
         Self::spanned(RsonDeErrorKind::UnknownVar(ident.to_string()), ident)
     }
 
+    /// Creates a [`DuplicateVar`](RsonDeErrorKind::DuplicateVar) error.
     pub fn duplicate_var(ident: &Ident) -> Self {
         Self::spanned(RsonDeErrorKind::DuplicateVar(ident.to_string()), ident)
     }
 
+    /// Creates an [`UnsupportedStmt`](RsonDeErrorKind::UnsupportedStmt) error.
     pub fn unsupported_stmt(stmt: &Stmt) -> Self {
         Self::spanned(RsonDeErrorKind::UnsupportedStmt(snippet(stmt)), stmt)
     }
 
+    /// Creates an [`UnexpectedExpr`](RsonDeErrorKind::UnexpectedExpr) error.
     pub fn unexpected(expected: impl Into<String>, found: &Expr) -> Self {
         let kind = RsonDeErrorKind::UnexpectedExpr {
             expected: expected.into(),
@@ -171,15 +209,18 @@ impl RsonDeError {
         Self::spanned(kind, found)
     }
 
+    /// Creates an [`ExceededRecursionLimit`](RsonDeErrorKind::ExceededRecursionLimit) error.
     pub fn exceeded_recursion_limit(node: &impl Spanned) -> Self {
         Self::spanned(RsonDeErrorKind::ExceededRecursionLimit, node)
     }
 
+    /// Sets the span to that of a syntax node, unless the error already has one.
     pub fn at(mut self, node: &impl Spanned) -> Self {
         self.span.get_or_insert_with(|| Span::of(node));
         self
     }
 
+    /// Sets the struct or enum name of a field or variant error, unless it already has one.
     pub fn with_outer(mut self, name: &str) -> Self {
         if let RsonDeErrorKind::UnknownVariant { outer, .. }
         | RsonDeErrorKind::UnknownField { outer, .. }
@@ -192,6 +233,7 @@ impl RsonDeError {
         self
     }
 
+    /// The position where the error starts.
     pub fn position(&self) -> Option<Position> {
         self.span.map(|span| span.start)
     }
@@ -272,6 +314,7 @@ impl DeError for RsonDeError {
     }
 }
 
+/// The source text of a syntax node on one line, shortened for use in messages.
 pub fn snippet(node: &impl Spanned) -> String {
     let text = node.span().source_text().unwrap_or_default();
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");

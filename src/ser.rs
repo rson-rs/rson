@@ -1,3 +1,5 @@
+//! Serialization: the entry points, [`RsonSerBuilder`] and [`RsonSerializer`].
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::{io, mem};
@@ -28,34 +30,66 @@ const RESERVED_IDENTIFIERS: &[&str] = &["Self", "_", "crate", "self", "super"];
 
 type Location = Vec<String>;
 
+/// Serializes a value without whitespace.
+///
+/// ```
+/// assert_eq!(rson_rs::to_string_compact(&(1, "a"))?, r#"(1,"a")"#);
+/// # Ok::<(), rson_rs::RsonSerError>(())
+/// ```
 pub fn to_string_compact<T: ?Sized + Serialize>(value: &T) -> RsonSerResult<String> {
     compact().to_string(value)
 }
 
+/// Serializes a value with one item per line and four spaces of indentation.
+///
+/// ```
+/// assert_eq!(rson_rs::to_string_pretty(&[1, 2])?, "(\n    1,\n    2,\n)");
+/// # Ok::<(), rson_rs::RsonSerError>(())
+/// ```
 pub fn to_string_pretty<T: ?Sized + Serialize>(value: &T) -> RsonSerResult<String> {
     pretty().to_string(value)
 }
 
+/// Serializes a value into a writer without whitespace.
 pub fn to_writer_compact<W: io::Write, T: ?Sized + Serialize>(writer: W, value: &T) -> RsonSerResult<()> {
     compact().to_writer(writer, value)
 }
 
+/// Serializes a value into a writer with one item per line.
 pub fn to_writer_pretty<W: io::Write, T: ?Sized + Serialize>(writer: W, value: &T) -> RsonSerResult<()> {
     pretty().to_writer(writer, value)
 }
 
+/// Creates a [`RsonSerBuilder`] with a custom formatter.
 pub fn builder<F: Formatter + Clone>(formatter: F) -> RsonSerBuilder<F> {
     RsonSerBuilder::with_formatter(formatter)
 }
 
+/// Creates a [`RsonSerBuilder`] that writes without whitespace.
 pub fn compact() -> RsonSerBuilder<CompactFormatter> {
     RsonSerBuilder::compact()
 }
 
+/// Creates a [`RsonSerBuilder`] that writes one item per line.
 pub fn pretty<'a>() -> RsonSerBuilder<PrettyFormatter<'a>> {
     RsonSerBuilder::pretty()
 }
 
+/// A configured serializer: formatter, options, variables and comments.
+///
+/// # Locations
+///
+/// Variables and comments are attached to values by location, the path from the serialized value to the
+/// value in question. The components of a path are:
+///
+/// - the name of a struct field (`"start"` and `"end"` for the bounds of a range);
+/// - the index of a sequence element, tuple element or tuple struct field, as a string (`"0"`); the content of a
+///   newtype struct or newtype variant is at index `"0"`;
+/// - a map key in compact form (`"\"key\""` for the string key `key`), followed by `":"` for the value of that entry.
+///
+/// The empty path is the serialized value itself.
+///
+/// Variables and comments are used up by the next `to_string*` or `to_writer*` call.
 pub struct RsonSerBuilder<F> {
     formatter: F,
     options: Options,
@@ -64,18 +98,21 @@ pub struct RsonSerBuilder<F> {
 }
 
 impl RsonSerBuilder<CompactFormatter> {
+    /// Creates a builder that writes without whitespace.
     pub fn compact() -> Self {
         Self::with_formatter(CompactFormatter)
     }
 }
 
 impl RsonSerBuilder<PrettyFormatter<'_>> {
+    /// Creates a builder that writes one item per line.
     pub fn pretty() -> Self {
         Self::with_formatter(PrettyFormatter::new())
     }
 }
 
 impl<F: Formatter + Clone> RsonSerBuilder<F> {
+    /// Creates a builder with a custom formatter.
     pub fn with_formatter(formatter: F) -> Self {
         Self {
             formatter,
@@ -85,11 +122,28 @@ impl<F: Formatter + Clone> RsonSerBuilder<F> {
         }
     }
 
+    /// Sets the options, see [`Options`].
     pub fn with_options(mut self, options: Options) -> Self {
         self.options = options;
         self
     }
 
+    /// Replaces the values at the given locations with the given text, usually a variable name.
+    ///
+    /// - If the text equals the name of the struct field it replaces, the field shorthand is written (`city` instead of
+    ///   `city: city`).
+    /// - A location that ends with `".."` followed by field names omits those fields of the struct at that location and
+    ///   writes `..text` instead, or a bare `..` if the text is empty.
+    ///
+    /// ```
+    /// use rson_rs::ser;
+    ///
+    /// let output = ser::compact()
+    ///     .with_vars([(vec!["0"], "first"), (vec!["1", "1"], "name")])
+    ///     .to_string(&[(1, "a"), (2, "b")])?;
+    /// assert_eq!(output, "(first,(2,name))");
+    /// # Ok::<(), rson_rs::RsonSerError>(())
+    /// ```
     pub fn with_vars(
         mut self,
         vars: impl IntoIterator<Item = (impl IntoIterator<Item = impl Into<String>>, impl Into<String>)>,
@@ -98,6 +152,7 @@ impl<F: Formatter + Clone> RsonSerBuilder<F> {
         self
     }
 
+    /// Like [`with_vars`](Self::with_vars), for a builder that is borrowed.
     pub fn add_vars(
         &mut self,
         vars: impl IntoIterator<Item = (impl IntoIterator<Item = impl Into<String>>, impl Into<String>)>,
@@ -109,6 +164,20 @@ impl<F: Formatter + Clone> RsonSerBuilder<F> {
         self
     }
 
+    /// Writes comments before the values at the given locations.
+    ///
+    /// A comment at a struct field is written before the field name, a comment at the empty location before
+    /// the whole output. The pretty formatter writes `//` lines, the compact formatter `/* */`.
+    ///
+    /// ```
+    /// use rson_rs::ser;
+    ///
+    /// let output = ser::pretty()
+    ///     .with_comments([(vec!["1"], "the second one")])
+    ///     .to_string(&vec![1, 2])?;
+    /// assert_eq!(output, "[\n    1,\n    // the second one\n    2,\n]");
+    /// # Ok::<(), rson_rs::RsonSerError>(())
+    /// ```
     pub fn with_comments(
         mut self,
         comments: impl IntoIterator<Item = (impl IntoIterator<Item = impl Into<String>>, impl Into<String>)>,
@@ -117,6 +186,7 @@ impl<F: Formatter + Clone> RsonSerBuilder<F> {
         self
     }
 
+    /// Like [`with_comments`](Self::with_comments), for a builder that is borrowed.
     pub fn add_comments(
         &mut self,
         comments: impl IntoIterator<Item = (impl IntoIterator<Item = impl Into<String>>, impl Into<String>)>,
@@ -129,6 +199,7 @@ impl<F: Formatter + Clone> RsonSerBuilder<F> {
         self
     }
 
+    /// Serializes a value to a string.
     pub fn to_string<T: ?Sized + Serialize>(&mut self, value: &T) -> RsonSerResult<String> {
         let mut buf = Vec::new();
         self.to_writer(&mut buf, value)?;
@@ -136,6 +207,7 @@ impl<F: Formatter + Clone> RsonSerBuilder<F> {
         String::from_utf8(buf).map_err(|err| RsonSerError::Utf8(err.utf8_error()))
     }
 
+    /// Serializes a value as a `let var_name = value;` statement.
     pub fn to_string_var<T: ?Sized + Serialize>(
         &mut self,
         value: &T,
@@ -147,6 +219,7 @@ impl<F: Formatter + Clone> RsonSerBuilder<F> {
         String::from_utf8(buf).map_err(|err| RsonSerError::Utf8(err.utf8_error()))
     }
 
+    /// Serializes a value into a writer.
     pub fn to_writer<T, W>(&mut self, writer: W, value: &T) -> RsonSerResult<()>
     where
         W: io::Write,
@@ -157,6 +230,7 @@ impl<F: Formatter + Clone> RsonSerBuilder<F> {
         options.with_stack(|| ser.serialize(value))
     }
 
+    /// Serializes a value as a `let var_name = value;` statement into a writer.
     pub fn to_writer_var<T, W>(&mut self, writer: W, value: &T, var_name: impl AsRef<str>) -> RsonSerResult<()>
     where
         W: io::Write,
@@ -178,6 +252,9 @@ impl<F: Formatter + Clone> RsonSerBuilder<F> {
     }
 }
 
+/// The [`serde::Serializer`].
+///
+/// Prefer [`RsonSerBuilder`]: it also makes sure the stack is large enough for the recursion limit.
 pub struct RsonSerializer<W, F = CompactFormatter> {
     writer: W,
     formatter: F,
@@ -190,6 +267,7 @@ pub struct RsonSerializer<W, F = CompactFormatter> {
 
 impl<W: io::Write> RsonSerializer<W> {
     #[inline]
+    /// Creates a serializer that writes without whitespace.
     pub fn new(writer: W) -> Self {
         RsonSerializer::with_formatter(writer, CompactFormatter)
     }
@@ -197,6 +275,7 @@ impl<W: io::Write> RsonSerializer<W> {
 
 impl<'a, W: io::Write> RsonSerializer<W, PrettyFormatter<'a>> {
     #[inline]
+    /// Creates a serializer that writes one item per line.
     pub fn pretty(writer: W) -> Self {
         Self::with_formatter(writer, PrettyFormatter::new())
     }
@@ -204,6 +283,7 @@ impl<'a, W: io::Write> RsonSerializer<W, PrettyFormatter<'a>> {
 
 impl<W: io::Write, F: Formatter> RsonSerializer<W, F> {
     #[inline]
+    /// Creates a serializer with a custom formatter.
     pub fn with_formatter(writer: W, formatter: F) -> Self {
         Self {
             writer,
@@ -217,46 +297,54 @@ impl<W: io::Write, F: Formatter> RsonSerializer<W, F> {
     }
 
     #[inline]
+    /// Sets the options, see [`Options`].
     pub fn with_options(mut self, options: &Options) -> Self {
         self.recursion_left = options.recursion_limit;
         self
     }
 
     #[inline]
+    /// Adds variables by location, see [`RsonSerBuilder::with_vars`].
     pub fn with_vars(mut self, vars: impl IntoIterator<Item = (Vec<String>, String)>) -> Self {
         self.vars.extend(vars);
         self
     }
 
     #[inline]
+    /// Adds comments by location, see [`RsonSerBuilder::with_comments`].
     pub fn with_comments(mut self, comments: impl IntoIterator<Item = (Vec<String>, String)>) -> Self {
         self.comments.extend(comments);
         self
     }
 
     #[inline]
+    /// Returns the writer.
     pub fn into_inner(self) -> W {
         self.writer
     }
 
     #[inline]
+    /// Writes the beginning of a `let` statement.
     pub fn begin_let(&mut self, var_name: &str) -> RsonSerResult<()> {
         self.formatter.begin_let(&mut self.writer, var_name)?;
         Ok(())
     }
 
     #[inline]
+    /// Writes the end of a `let` statement.
     pub fn end_let(&mut self) -> RsonSerResult<()> {
         self.formatter.end_let(&mut self.writer)?;
         Ok(())
     }
 
     #[inline]
+    /// The variable attached to the current location.
     pub fn find_var_name(&self) -> Option<&String> {
         self.vars.get(&self.current_location)
     }
 
     #[inline]
+    /// Writes the variable attached to the current location; returns whether there is one.
     pub fn maybe_write_var(&mut self) -> RsonSerResult<bool> {
         if let Some(var) = self.vars.get(&self.current_location) {
             self.writer.write_all(var.as_bytes())?;
@@ -267,6 +355,7 @@ impl<W: io::Write, F: Formatter> RsonSerializer<W, F> {
     }
 
     #[inline]
+    /// Writes the comment attached to the current location, if there is one.
     pub fn maybe_write_comment(&mut self) -> RsonSerResult<()> {
         if let Some(text) = self.comments.get(&self.current_location) {
             self.formatter.write_comment(&mut self.writer, text)?;
@@ -275,12 +364,14 @@ impl<W: io::Write, F: Formatter> RsonSerializer<W, F> {
     }
 
     #[inline]
+    /// Writes the comment and then the variable or the value for the current location.
     pub fn serialize<T: ?Sized + Serialize>(&mut self, value: &T) -> RsonSerResult<()> {
         self.maybe_write_comment()?;
         self.serialize_value(value)
     }
 
     #[inline]
+    /// Writes the variable attached to the current location, or else the value.
     pub fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> RsonSerResult<()> {
         if !self.maybe_write_var()? {
             value.serialize(self)?;
@@ -289,6 +380,7 @@ impl<W: io::Write, F: Formatter> RsonSerializer<W, F> {
     }
 
     #[inline]
+    /// Writes a name as it is.
     pub fn serialize_name(&mut self, name: impl AsRef<[u8]>) -> RsonSerResult<()> {
         self.writer.write_all(name.as_ref())?;
         Ok(())
@@ -329,6 +421,7 @@ impl<W: io::Write, F: Formatter> RsonSerializer<W, F> {
     }
 
     #[inline]
+    /// The fields to omit from the struct at the current location and the text to write after `..`.
     pub fn get_struct_fields_to_skip(&self) -> (Vec<String>, Option<String>) {
         let mut location = self.current_location.clone();
         location.push("..".to_string());
@@ -613,6 +706,7 @@ where
     }
 }
 
+/// The serializer of sequences, tuples, maps and structs.
 pub struct RsonCompoundSerializer<'a, W: 'a, F: 'a> {
     ser: &'a mut RsonSerializer<W, F>,
     current_element_index: usize,

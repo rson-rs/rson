@@ -1,151 +1,322 @@
 ## Rust Object Notation
 
-[![Build Status](https://travis-ci.org/rson-rs/rson.png?branch=master)](https://travis-ci.org/rson-rs/rson)
+[![Build Status](https://github.com/rson-rs/rson/actions/workflows/ci.yml/badge.svg)](https://github.com/rson-rs/rson/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/rson_rs.svg)](https://crates.io/crates/rson_rs)
 [![Docs](https://docs.rs/rson_rs/badge.svg)](https://docs.rs/rson_rs)
 [![Gitter](https://badges.gitter.im/rson-rs/rson.svg)](https://gitter.im/rson-rs/rson)
 
-RSON is a simple readable data serialization format that looks similar to Rust syntax.
-It's designed to support all of [Serde's data model](https://serde.rs/data-model.html), so
-structs, enums, tuples, arrays, generic maps, and primitive values. RSON is a fork of
-[RON](https://github.com/ron-rs/ron) library, but provides a more appropriate Rust-lang syntax. 
+RSON is a readable data serialization format whose syntax is a subset of Rust expression syntax: a value
+is written the way it would be written in Rust source code. It supports all of
+[Serde's data model](https://serde.rs/data-model.html) and adds variables, so that repeated parts of a
+document can be named and reused.
 
-### Example in JSON
+RSON started as a fork of [RON](https://github.com/ron-rs/ron). The difference is the syntax: RON writes
+structs as `Name(field: value)`, RSON writes them as Rust does, `Name { field: value }`.
 
-```json
-{
-   "materials": {
-        "metal": {
-            "reflectivity": 1.0
-        },
-        "plastic": {
-            "reflectivity": 0.5
-        }
-   },
-   "entities": [
-        {
-            "name": "hero",
-            "material": "metal"
-        },
-        {
-            "name": "moster",
-            "material": "plastic"
-        }
-   ]
+### Example
+
+```rust,ignore
+// Line and /* block */ comments are allowed.
+let plastic = "plastic";
+
+Scene {
+    materials: map! {
+        "metal": Material { reflectivity: 1.0 },
+        plastic: Material { reflectivity: 0.5 },
+    },
+    entities: [
+        Entity { name: "hero", material: "metal", position: (0.0, 1.5) },
+        Entity { name: "monster", material: plastic, position: (4.0, -2.0) },
+    ],
+    light: Light::Point { intensity: 0.8, color: Color::Rgb(255, 240, 200) },
+    fog: None,
 }
 ```
 
-Notice these issues:
-  1. Struct and maps are the same
-    - random order of exported fields
-      - annoying and inconvenient for reading
-      - doesn't work well with version control
-    - quoted field names
-      - too verbose
-    - no support for enums
-  2. No trailing comma allowed
-  3. No comments allowed
+### Usage
 
-### Same example in RSON
+```sh
+cargo add rson_rs
+```
 
 ```rust
-/*
- * Scene object example
- */
-Scene { // class name is optional
-    materials: { // this is a map
-        "metal": {
-            reflectivity: 1.0,
-        },
-        "plastic": {
-            reflectivity: 0.5,
-        },
-    },
-    entities: [ // this is an array
-        { // this is an object
-            name: "hero",
-            material: "metal",
-        },
-        {
-            name: "monster",
-            material: "plastic",
-        },
-    ],
+use rson_rs::{from_str, to_string_compact, to_string_pretty};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, PartialEq, Deserialize, Serialize)]
+struct Player {
+    name: String,
+    level: u32,
+    position: (f32, f32),
+    guild: Option<String>,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let player: Player = from_str(
+        r#"
+        Player {
+            name: "Ferris",
+            level: 7,
+            position: (1.5, -2.0),
+            guild: "Rustaceans", // `Some(...)` is optional
+        }
+        "#,
+    )?;
+    assert_eq!(player.guild.as_deref(), Some("Rustaceans"));
+
+    assert_eq!(
+        to_string_compact(&player)?,
+        r#"Player{name:"Ferris",level:7,position:(1.5,-2.0),guild:"Rustaceans"}"#
+    );
+    assert_eq!(
+        to_string_pretty(&player)?,
+        r#"Player {
+    name: "Ferris",
+    level: 7,
+    position: (
+        1.5,
+        -2.0,
+    ),
+    guild: "Rustaceans",
+}"#
+    );
+    Ok(())
 }
 ```
 
-The RSON format uses `{`..`}` brackets for *heterogeneous* structures (classes) and
-*homogeneous* maps, where classes are different from maps by keys: in classes those
-are identifiers, but in maps those are values. Additionally, it uses `(`..`)` brackets
-for heterogeneous tuples, and `[`..`]` for homogeneous arrays. This distinction allows
-us to solve the biggest problem with JSON.
+Other entry points: `from_bytes`, `from_reader`, `from_str_seed`, `to_writer_compact`, `to_writer_pretty`,
+and the builders `de::builder()`, `ser::compact()`, `ser::pretty()` described below.
 
-### Same example in RON
+### Syntax
+
+A document is a sequence of `let` statements followed by one expression, the value of the document.
+The full description is in [docs/grammar.md](docs/grammar.md).
+
+| Data type           | RSON                                                                   |
+| ------------------- | ---------------------------------------------------------------------- |
+| `bool`              | `true`, `false`                                                        |
+| integers            | `42`, `-1`, `0xff`, `0b101`, `1_000`, `5u8`, `b'a'`                    |
+| floats              | `1.5`, `-2`, `1e3`, `f64::NAN`, `f64::INFINITY`, `f64::NEG_INFINITY`   |
+| `char`              | `'c'`, `'\n'`                                                          |
+| strings             | `"text"`, `"escaped \"quotes\""`, `r#"raw "string""#`                  |
+| bytes               | `b"bytes"`                                                             |
+| `Option`            | `None`, `Some(1)` or just `1`                                          |
+| unit                | `()`                                                                   |
+| unit struct         | `Name`                                                                 |
+| newtype struct      | `Name(1)`                                                              |
+| tuple struct        | `Name(1, "a")`                                                         |
+| struct              | `Name { a: 1, b: "text" }`                                             |
+| tuple               | `(1, "a")`, `(1,)`                                                     |
+| sequence            | `[1, 2, 3]`                                                            |
+| fixed-size array    | `(1, 2, 3)` or `[1, 2, 3]`                                             |
+| map                 | `map! { "key": 1, "other": 2 }`                                        |
+| enum variants       | `Enum::Unit`, `Enum::Newtype(1)`, `Enum::Tuple(1, 2)`, `Enum::Struct { a: 1 }` |
+| ranges              | `1..5`, `1..=5`, `1..`, `..5`                                          |
+
+Struct names are required and checked. The enum name of a variant is optional when the target type is
+known (`Unit`, `Newtype(1)`). Trailing commas are allowed everywhere. Parentheses around a single value
+only group it: `(1)` is `1`, a tuple of one element is `(1,)`.
+
+Names that are Rust keywords are written as raw identifiers, for example a field renamed to `type` is
+`r#type: 1`. A unit variant or unit struct named `None` is `r#None`, to tell it from the empty `Option`.
+
+#### Variables
 
 ```rust
-Scene( // class name is optional
-    materials: { // this is a map
-        "metal": (
-            reflectivity: 1.0,
-        ),
-        "plastic": (
-            reflectivity: 0.5,
-        ),
-    },
-    entities: [ // this is an array
-        (
-            name: "hero",
-            material: "metal",
-        ),
-        (
-            name: "monster",
-            material: "plastic",
-        ),
-    ],
-)
+use rson_rs::de;
+use serde::Deserialize;
+
+#[derive(Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+struct Server {
+    host: String,
+    port: u16,
+    tls: bool,
+    tags: Vec<String>,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let document = de::builder().from_str(
+        r#"
+        let host = "example.org";
+        let base = Server { host, port: 80, tags: ["web"], .. };
+        let ports = (443, 8443);
+
+        [
+            base,
+            Server { port: ports.0, tls: true, ..base },
+            Server { host: "backup.example.org", port: base.port, .. },
+        ]
+        "#,
+    )?;
+
+    let servers: Vec<Server> = document.deserialize()?;
+    assert_eq!(servers[1].host, "example.org");
+    assert_eq!(servers[1].port, 443);
+    assert_eq!(servers[1].tags, ["web"]);
+    assert_eq!(servers[2].tags, Vec::<String>::new());
+
+    // Variables can be read on their own.
+    let ports: (u16, u16) = document.deserialize_var("ports")?;
+    assert_eq!(ports, (443, 8443));
+    Ok(())
+}
 ```
 
-Unlike RSON, the RON format uses `(`..`)` brackets for all *heterogeneous* structures (classes
-and tuples), while preserving the `{`..`}` for maps, and `[`..`]` for *homogeneous* arrays. This
-is non-traditional syntax for classes of both the JSON and the native Rust representation.
+- `let name = value;` defines a variable. A name can be defined only once; the order of definitions does
+  not matter.
+- A variable is used by name, and its parts by field or tuple index: `base.port`, `ports.0`.
+- `Server { host, .. }` is the field shorthand for `host: host`.
+- `..base` takes the fields that are not listed from another struct value.
+- A bare `..` leaves the remaining fields to the defaults of the Rust type (`#[serde(default)]`).
 
-### RSON heterogeneous structures syntax
+#### Comments
 
-Here are the general rules to parse the heterogeneous structures:
+`// line` and `/* block */` comments (block comments can be nested) are allowed anywhere between tokens.
+Doc comments (`///`, `/** */`) are accepted and ignored as well.
 
-| class is named? | fields are named? | what is it?               | example             |
-| --------------- | ------------------| ------------------------- | ------------------- |
-| no              | no                | tuple                     | `(a, b)`            |
-| yes/no          | no                | tuple struct              | `Name(a, b)`        |
-| yes             | no                | enum value                | `Variant(a, b)`     |
-| yes/no          | yes               | struct                    | `{f1: a, f2: b,}`   |
+### Serialization
 
-### Specification
+`to_string_compact` writes without whitespace, `to_string_pretty` with one item per line. The pretty output
+is configured with `PrettyFormatter`:
 
-There is a very basic, work in progress specification available on
-[the wiki page](https://github.com/rson-rs/rson/wiki/Specification).
+```rust
+use rson_rs::ser::{self, formatter::PrettyFormatter};
+use serde::Serialize;
 
-### Appendix
+#[derive(Serialize)]
+struct Report {
+    title: String,
+    scores: Vec<u8>,
+    range: std::ops::Range<u8>,
+}
 
-Why not XML?
-  - too verbose
-  - unclear how to treat attributes vs contents
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let report = Report {
+        title: "Weekly".to_string(),
+        scores: vec![98, 87, 92],
+        range: 0..100,
+    };
 
-Why not YAML?
-  - significant white-space 
-  - specification is too big
+    let formatter = PrettyFormatter::new().with_compact_arrays(true);
+    assert_eq!(
+        ser::builder(formatter).to_string(&report)?,
+        r#"Report {
+    title: "Weekly",
+    scores: [98, 87, 92],
+    range: 0..100,
+}"#
+    );
+    Ok(())
+}
+```
 
-Why not TOML?
-  - alien syntax
-  - absolute paths are not scalable
+Available options: `with_indent`, `with_use_trailing_comma`, `with_explicit_some`,
+`with_full_enum_variant_name`, `with_compact_arrays`, `with_compact_tuples`, `with_compact_structs`,
+`with_compact_maps`, `with_depth_limit`.
 
-Why not RON?
-  - non-traditional syntax for classes
-  - confuse between class and map syntax
-  - does not support block comments
+#### Writing variables and comments
 
-Why not XXX?
-  - if you know a better format, tell me!
+The serializer can replace a value with a variable name and put a comment before a value. Both are addressed
+by the path to the value: field names, element indices and map keys.
+
+```rust
+use rson_rs::ser;
+use serde::Serialize;
+
+#[derive(Serialize)]
+struct Address {
+    city: String,
+    zip: u32,
+}
+
+#[derive(Serialize)]
+struct User {
+    name: String,
+    address: Address,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let user = User {
+        name: "Alice".to_string(),
+        address: Address {
+            city: "Rustville".to_string(),
+            zip: 10001,
+        },
+    };
+
+    let mut serializer = ser::pretty();
+    let city = serializer.to_string_var(&user.address.city, "city")?;
+    let document = serializer
+        .with_vars([(["address", "city"], "city")])
+        .with_comments([(["name"], "Display name")])
+        .to_string(&user)?;
+
+    assert_eq!(
+        format!("{city}\n{document}"),
+        r#"let city = "Rustville";
+User {
+    // Display name
+    name: "Alice",
+    address: Address {
+        city,
+        zip: 10001,
+    },
+}"#
+    );
+    Ok(())
+}
+```
+
+### Errors
+
+Deserialization errors carry the position in the document and a short message:
+
+```rust
+use rson_rs::{Position, RsonDeErrorKind, from_str};
+
+let err = from_str::<Vec<u8>>("[1, 2,\n \"three\"]").unwrap_err();
+assert_eq!(err.to_string(), "2:2: Expected u8, found `\"three\"`");
+assert_eq!(err.position(), Some(Position { line: 2, column: 2 }));
+
+let err = from_str::<u8>("let a = 1;\nb").unwrap_err();
+assert_eq!(err.kind, RsonDeErrorKind::UnknownVar("b".to_string()));
+```
+
+### Limits
+
+Nesting is limited to 128 levels by default, for both reading and writing; deeper data is an error
+instead of a stack overflow. The limit is changed with `Options`:
+
+```rust
+use rson_rs::Options;
+
+let options = Options::new().with_recursion_limit(4);
+assert!(options.from_str::<Vec<Vec<u8>>>("[[1], [2]]").is_ok());
+assert!(options.from_str::<Vec<Vec<Vec<Vec<Vec<u8>>>>>>("[[[[[1]]]]]").is_err());
+```
+
+### Limitations
+
+- RSON is not fully self-describing. `#[serde(untagged)]`, `#[serde(tag = "...")]` and `#[serde(flatten)]`
+  work, with two restrictions inside such types: an enum variant must be written with its enum name
+  (`Enum::Variant(1)`, which is what the serializer does), and a newtype struct cannot be told from its
+  content (`Wrapper(1)` and `1` are the same).
+- Struct, enum, variant and field names must be valid Rust identifiers. Names produced by
+  `#[serde(rename = "...")]` that are not identifiers are rejected by the serializer.
+- Values are always deserialized as owned data: `&str` and `&[u8]` fields are not supported.
+- The parser is built on [`syn`](https://docs.rs/syn). A parsed document is not `Send`, and the text of
+  every parsed document stays in memory until its thread exits, which matters for long-running threads
+  that parse a lot of input.
+
+### Why not RON?
+
+RON is the closest relative, and a good choice if you do not need variables. RSON differs in two ways:
+
+- structs use braces, as in Rust, so a document can be read and highlighted as Rust code;
+- values can be named with `let` and reused, including parts of other values and struct update syntax.
+
+The price is that maps need the `map!` prefix, because `{ ... }` alone is a block in Rust.
 
 ## License
 

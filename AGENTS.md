@@ -14,7 +14,9 @@ supports `let` variables, field access (`user.address.city`), field shorthand (`
 
 | Path | Purpose |
 | --- | --- |
-| `src/lib.rs` | Crate lints (`deny(unsafe_code)`, no `unwrap` / `expect` / `panic` outside tests); modules `de`, `ser`, `options`; re-exports of the entry points, `Options` and the error types |
+| `README.md` | User documentation; included as the crate docs, so its `rust` code blocks are doctests. RSON samples are marked `rust,ignore` and checked by `tests/docs.rs` |
+| `docs/grammar.md` | Format specification: grammar, accepted values per type, serialization rules, `deserialize_any` mapping |
+| `src/lib.rs` | Crate docs (`README.md`), crate lints (`deny(unsafe_code)`, no `unwrap` / `expect` / `panic` outside tests); modules `de`, `ser`, `options`; re-exports of the entry points, `Options` and the error types |
 | `src/options.rs` | `Options { recursion_limit }` with `from_str` / `from_bytes` / `from_reader` / `from_str_seed` / `to_string_*` / `to_writer_*`; `with_stack` runs a closure on a stack large enough for the recursion limit (`stacker`) |
 | `src/de.rs` | `from_str`, `from_bytes`, `from_reader`, `from_str_seed`, `RsonDeBuilder` (`with_options`, `deserialize`, `deserialize_seed`, `deserialize_var`), `RsonDeserializer` (`serde::Deserializer` over `&syn::Expr`) |
 | `src/de/parser.rs` | `RsonParser`: lexes the input, checks nesting (`check_nesting`), parses with `syn`, splits statements into `vars` (`let` bindings) and `return_expr`; `resolve_expr` follows variables, field paths and parentheses to a fixpoint; `parse_map_macro` parses `map!{ k: v }` bodies; `ident_name` / `ident_is` strip `r#` |
@@ -30,6 +32,7 @@ supports `let` variables, field access (`user.address.city`), field shorthand (`
 | `tests/vars.rs` | Variables, field access, struct update, `deserialize_var`, serializer variable substitution, `tests/rsons/simple/user.rson` |
 | `tests/roundtrip.rs`, `tests/values.rs` | Round-trips of edge-case values, `deserialize_any` users (untagged / internally tagged / flatten) |
 | `tests/robustness.rs` | Recursion limits, identifier validation and raw identifiers, enums inside untagged / tagged / flattened types |
+| `tests/docs.rs` | Parses every `rust,ignore` block of `README.md` as a document |
 | `tests/errors.rs`, `tests/api.rs` | Exact error messages, kinds and spans; entry points, `Options`, seeds |
 | `tests/rsons/` | `simple/user.rson` is read by `tests/vars.rs`; `complex/` holds design sketches of future syntax (`use`, `struct`/`enum` declarations, field defaults, multi-file modules) that no code parses yet |
 
@@ -61,7 +64,8 @@ not grow the stack.
 
 ```sh
 cargo build --all-targets
-cargo test                          # integration tests in tests/, there are no unit tests
+cargo test                          # integration tests in tests/ and doctests (README.md, rustdoc examples)
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 cargo run --example user
 cargo +nightly fmt                  # .rustfmt.toml uses unstable options, stable rustfmt ignores them
 cargo +nightly fmt --check
@@ -88,7 +92,10 @@ CI (`.github/workflows/ci.yml`) runs `cargo +nightly fmt --check`, `cargo clippy
   (serializer) so that the recursion limit holds.
 - Positions and snippets come from `proc_macro2` spans, which requires its `span-locations` feature.
 - Public type names are prefixed with `Rson` (`RsonParser`, `RsonDeserializer`, `RsonSerBuilder`).
-- Tests use `serde_derive` macros directly (`serde` is used without the `derive` feature).
+- Tests use `serde_derive` macros directly; doctests use `serde::{Deserialize, Serialize}` (the `derive` feature is
+  enabled for dev-dependencies only).
+- Public items have rustdoc comments. A change of syntax or behaviour must be reflected in `README.md` and
+  `docs/grammar.md`; statements there are backed by tests, so add one when documenting new behaviour.
 - `Cargo.lock` is git-ignored (library crate).
 
 ## Format notes
@@ -128,6 +135,4 @@ CI (`.github/workflows/ci.yml`) runs `cargo +nightly fmt --check`, `cargo clippy
 - `RsonParser` (and `RsonDeBuilder`) is `!Send`, because `syn` AST nodes hold `proc_macro2::Span`.
 - Stack growth relies on `stacker`, which is a no-op on targets it does not support (for example wasm); there a small
   stack can still overflow below the recursion limit.
-- `README.md` describes the old syntax, and a struct without a name (`{ a: 1 }`) is not supported; `src/lib.rs` has
-  no crate docs (`#![doc = include_str!("../README.md")]` is planned together with the README rewrite).
 - `syn` is used at 2.x; 3.x is in `Cargo.lock` only as a dependency of the `thiserror` / `serde_derive` proc macros.
