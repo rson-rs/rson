@@ -76,7 +76,9 @@ taplo fmt                           # TOML formatting, config in .taplo.toml
 CI (`.github/workflows/ci.yml`) runs `cargo +nightly fmt --check`, `cargo clippy --all-targets -- -D warnings`,
 `cargo test` in debug and release, `cargo doc` with `-D warnings`, and `cargo check --all-targets` on the MSRV.
 
-Before a release: update `CHANGELOG.md` (set the date of the version), run `cargo publish --dry-run`.
+Before a release: move the entries of `[Unreleased]` in `CHANGELOG.md` under the new version with its date, bump
+`version` in `Cargo.toml`, run `cargo publish --dry-run`. Links in `README.md` must be absolute (it is rendered on
+crates.io and docs.rs).
 
 ## Conventions
 

@@ -11,7 +11,7 @@ authors = [
 ]
 description = "Rust Object Notation: a Serde data format with Rust syntax and variables"
 readme = "README.md"
-categories = ["encoding"]
+categories = ["encoding", "config", "parser-implementations"]
 repository = "https://github.com/rson-rs/rson"
 documentation = "https://docs.rs/rson_rs/"
 exclude = [".github", ".rustfmt.toml", ".taplo.toml", "AGENTS.md", "tests/rsons/complex"]

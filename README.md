@@ -90,7 +90,7 @@ and the builders `de::builder()`, `ser::compact()`, `ser::pretty()` described be
 ### Syntax
 
 A document is a sequence of `let` statements followed by one expression, the value of the document.
-The full description is in [docs/grammar.md](docs/grammar.md).
+The full description is in [docs/grammar.md](https://github.com/rson-rs/rson/blob/master/docs/grammar.md).
 
 | Data type           | RSON                                                                   |
 | ------------------- | ---------------------------------------------------------------------- |
@@ -322,8 +322,8 @@ The price is that maps need the `map!` prefix, because `{ ... }` alone is a bloc
 
 Licensed under either of
 
-- Apache License, Version 2.0, ([LICENSE-APACHE](LICENSE-APACHE)
+- Apache License, Version 2.0, ([LICENSE-APACHE](https://github.com/rson-rs/rson/blob/master/LICENSE-APACHE)
   or [apache.org/licenses/LICENSE-2.0](https://www.apache.org/licenses/LICENSE-2.0))
-- MIT license ([LICENSE-MIT](LICENSE-MIT) or [opensource.org/licenses/MIT](https://opensource.org/licenses/MIT))
+- MIT license ([LICENSE-MIT](https://github.com/rson-rs/rson/blob/master/LICENSE-MIT) or [opensource.org/licenses/MIT](https://opensource.org/licenses/MIT))
 
 at your option.
