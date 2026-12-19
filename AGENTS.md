@@ -2,7 +2,7 @@
 
 ## Project
 
-`rson_rs` (v0.2.1, edition 2024, MIT OR Apache-2.0) is a Serde data format, "Rust Object Notation": a fork of RON whose syntax is
+`rson_rs` (v0.3.0, edition 2024, MSRV 1.88, MIT OR Apache-2.0) is a Serde data format, "Rust Object Notation": a fork of RON whose syntax is
 closer to real Rust.
 
 The input is parsed as Rust statements with `syn` and deserialized from the resulting AST. On top of plain values it
@@ -73,8 +73,10 @@ cargo clippy --all-targets -- -D warnings   # as in CI
 taplo fmt                           # TOML formatting, config in .taplo.toml
 ```
 
-CI (`.github/workflows/ci.yml`) runs `cargo +nightly fmt --check`, `cargo clippy --all-targets -- -D warnings` and
-`cargo test`.
+CI (`.github/workflows/ci.yml`) runs `cargo +nightly fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+`cargo test` in debug and release, `cargo doc` with `-D warnings`, and `cargo check --all-targets` on the MSRV.
+
+Before a release: update `CHANGELOG.md` (set the date of the version), run `cargo publish --dry-run`.
 
 ## Conventions
 
@@ -97,6 +99,11 @@ CI (`.github/workflows/ci.yml`) runs `cargo +nightly fmt --check`, `cargo clippy
 - Public items have rustdoc comments. A change of syntax or behaviour must be reflected in `README.md` and
   `docs/grammar.md`; statements there are backed by tests, so add one when documenting new behaviour.
 - `Cargo.lock` is git-ignored (library crate).
+- User-visible changes go into `CHANGELOG.md`, with format changes and API changes in separate sections.
+- `rust-version` in `Cargo.toml` is the MSRV; clippy's `incompatible_msrv` lint checks std APIs against it. Raising
+  it needs a changelog entry and the new version in the `msrv` CI job.
+- `syn` and `proc-macro2` are used without default features: `syn` has no `extra-traits`, so AST nodes have no
+  `Debug` / `PartialEq` (compare with `match`, print with `snippet`).
 
 ## Format notes
 

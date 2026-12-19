@@ -4,7 +4,6 @@ use std::fmt::Display;
 use std::io;
 use std::str::FromStr;
 
-use paste::paste;
 use serde::de::{DeserializeOwned, DeserializeSeed, Visitor};
 use serde::{Deserialize, Deserializer};
 use syn::spanned::Spanned;
@@ -425,15 +424,13 @@ where
 }
 
 macro_rules! deserialize_number_method {
-    ($ty:ident, $parse:ident) => {
-        paste! {
-            fn [<deserialize_ $ty>]<V>(self, visitor: V) -> Result<V::Value, Self::Error>
-            where
-                V: Visitor<'de>,
-            {
-                let expr = self.resolve_current_expr()?;
-                visitor.[<visit_ $ty>]($parse(expr, stringify!($ty))?)
-            }
+    ($method:ident, $visit:ident, $ty:literal, $parse:ident) => {
+        fn $method<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+        where
+            V: Visitor<'de>,
+        {
+            let expr = self.resolve_current_expr()?;
+            visitor.$visit($parse(expr, $ty)?)
         }
     };
 }
@@ -542,20 +539,20 @@ impl<'a, 'de> Deserializer<'de> for RsonDeserializer<'a> {
         }
     }
 
-    deserialize_number_method!(i8, parse_int);
-    deserialize_number_method!(i16, parse_int);
-    deserialize_number_method!(i32, parse_int);
-    deserialize_number_method!(i64, parse_int);
-    deserialize_number_method!(i128, parse_int);
+    deserialize_number_method!(deserialize_i8, visit_i8, "i8", parse_int);
+    deserialize_number_method!(deserialize_i16, visit_i16, "i16", parse_int);
+    deserialize_number_method!(deserialize_i32, visit_i32, "i32", parse_int);
+    deserialize_number_method!(deserialize_i64, visit_i64, "i64", parse_int);
+    deserialize_number_method!(deserialize_i128, visit_i128, "i128", parse_int);
 
-    deserialize_number_method!(u8, parse_int);
-    deserialize_number_method!(u16, parse_int);
-    deserialize_number_method!(u32, parse_int);
-    deserialize_number_method!(u64, parse_int);
-    deserialize_number_method!(u128, parse_int);
+    deserialize_number_method!(deserialize_u8, visit_u8, "u8", parse_int);
+    deserialize_number_method!(deserialize_u16, visit_u16, "u16", parse_int);
+    deserialize_number_method!(deserialize_u32, visit_u32, "u32", parse_int);
+    deserialize_number_method!(deserialize_u64, visit_u64, "u64", parse_int);
+    deserialize_number_method!(deserialize_u128, visit_u128, "u128", parse_int);
 
-    deserialize_number_method!(f32, parse_float);
-    deserialize_number_method!(f64, parse_float);
+    deserialize_number_method!(deserialize_f32, visit_f32, "f32", parse_float);
+    deserialize_number_method!(deserialize_f64, visit_f64, "f64", parse_float);
 
     fn deserialize_char<V>(self, visitor: V) -> Result<V::Value, Self::Error>
     where

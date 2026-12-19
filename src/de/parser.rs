@@ -1,8 +1,8 @@
 //! Parsing of documents and resolution of variables.
 
-use std::collections::{HashMap, HashSet};
-use std::ptr;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
+use std::{fmt, ptr};
 
 use proc_macro2::{Span, TokenStream, TokenTree};
 use syn::parse::{Parse, ParseStream, Parser};
@@ -20,12 +20,27 @@ const NESTING_KEYWORDS: &[&str] = &[
 ];
 
 /// A parsed document: its variables and its trailing expression.
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct RsonParser {
     /// The expressions of the `let` statements by variable name.
     pub vars: HashMap<String, Box<Expr>>,
     /// The trailing expression, the value of the document.
     pub return_expr: Option<Expr>,
+}
+
+impl fmt::Debug for RsonParser {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let vars: BTreeMap<_, _> = self
+            .vars
+            .iter()
+            .map(|(name, expr)| (name, snippet(expr.as_ref())))
+            .collect();
+
+        f.debug_struct("RsonParser")
+            .field("vars", &vars)
+            .field("return_expr", &self.return_expr.as_ref().map(snippet))
+            .finish()
+    }
 }
 
 impl FromStr for RsonParser {
