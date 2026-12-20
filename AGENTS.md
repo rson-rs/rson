@@ -19,7 +19,10 @@ supports `let` variables, field access (`user.address.city`), field shorthand (`
 | `src/lib.rs` | Crate docs (`README.md`), crate lints (`deny(unsafe_code)`, no `unwrap` / `expect` / `panic` outside tests); modules `de`, `ser`, `options`; re-exports of the entry points, `Options` and the error types |
 | `src/options.rs` | `Options { recursion_limit }` with `from_str` / `from_bytes` / `from_reader` / `from_str_seed` / `to_string_*` / `to_writer_*`; `with_stack` runs a closure on a stack large enough for the recursion limit (`stacker`) |
 | `src/de.rs` | `from_str`, `from_bytes`, `from_reader`, `from_str_seed`, `RsonDeBuilder` (`with_options`, `deserialize`, `deserialize_seed`, `deserialize_var`), `RsonDeserializer` (`serde::Deserializer` over `&syn::Expr`) |
-| `src/de/parser.rs` | `RsonParser`: lexes the input, checks nesting (`check_nesting`), parses with `syn`, splits statements into `vars` (`let` bindings) and `return_expr`; `resolve_expr` follows variables, field paths and parentheses to a fixpoint; `parse_map_macro` parses `map!{ k: v }` bodies; `ident_name` / `ident_is` strip `r#` |
+| `src/de/parser.rs` | `RsonParser`, one parsed document (module): lexes the input, checks nesting (`check_nesting`), parses statements with its own loop over `syn` parsers (`parse_statements`) into `vars`, `return_expr`, `decls`, `uses`; `imports` is filled by `RsonPackage`; `parse_map_macro` parses `map!{ k: v }` bodies; `ident_name` / `ident_is` strip `r#` |
+| `src/de/package.rs` | `RsonPackage`: the entry document and the modules it imports; loading and linking of `use` statements; `resolve_expr` and the `find_*` functions follow variables, imported modules and field paths across modules on `RsonScoped` (expression + module); `find_decl` / `find_fields_decl` look declarations up |
+| `src/de/decl.rs` | `RsonDecl` and friends: parsing of `struct` / `enum` declarations (`field: Type = default`), which `syn` cannot parse itself |
+| `src/de/loader.rs` | `RsonLoader` trait, `FsLoader` (`a::b` is `<root>/a/b.rson`), `MemoryLoader` |
 | `src/de/accessor.rs` | `SeqAccess` / `MapAccess` / `EnumAccess` implementations; `RsonVariantMapAccessor` presents `Enum::Variant(..)` as a single-entry map for `deserialize_any` |
 | `src/de/error.rs` | `RsonDeError { kind, span }`, `RsonDeErrorKind`, `Span`, `Position` (1-based line and column, `end` is exclusive), `snippet` (source text of a node for messages) |
 | `src/ser.rs` | `to_string_*`, `to_writer_*`, `RsonSerBuilder` (`with_options`, `with_vars`, `with_comments`, `to_string_var`, `to_writer`), `RsonSerializer`, `identifier` (validation and `r#`), range output |
@@ -31,10 +34,11 @@ supports `let` variables, field access (`user.address.city`), field shorthand (`
 | `tests/format.rs` | Byte strings, byte literals, number suffixes, ranges, `PrettyFormatter` options, comments |
 | `tests/vars.rs` | Variables, field access, struct update, `deserialize_var`, serializer variable substitution, `tests/rsons/simple/user.rson` |
 | `tests/roundtrip.rs`, `tests/values.rs` | Round-trips of edge-case values, `deserialize_any` users (untagged / internally tagged / flatten) |
+| `tests/modules.rs` | Declarations (defaults, undeclared names), `use`, loaders, errors in modules, the package in `tests/rsons/complex` |
 | `tests/robustness.rs` | Recursion limits, identifier validation and raw identifiers, enums inside untagged / tagged / flattened types |
 | `tests/docs.rs` | Parses every `rust,ignore` block of `README.md` as a document |
 | `tests/errors.rs`, `tests/api.rs` | Exact error messages, kinds and spans; entry points, `Options`, seeds |
-| `tests/rsons/` | `simple/user.rson` is read by `tests/vars.rs`; `complex/` holds design sketches of future syntax (`use`, `struct`/`enum` declarations, field defaults, multi-file modules) that no code parses yet |
+| `tests/rsons/` | `simple/user.rson` is read by `tests/vars.rs`; `complex/` is a package of three modules read by `tests/modules.rs` |
 
 ### Serializer locations: variables and comments
 
@@ -92,6 +96,13 @@ crates.io and docs.rs).
   via `with_outer`.
 - Names read from the input are compared through `ident_is` / `ident_name` (they strip `r#`), except `None` and
   `Some`, which must stay raw-sensitive (`is_expr_path_none`, `some_call_arg`).
+- An expression is meaningful only together with its module: pass `RsonScoped`, create nested deserializers with
+  `child` (same module) or `child_scoped`, and never resolve an expression against another module's variables.
+  The trait methods of `RsonDeserializer` start with `self.resolve()?` and run their body in `this.labeled(..)`,
+  which stamps errors with the module of the resolved expression (`RsonDeError::in_module`); errors created
+  outside of it must be stamped where they are created.
+- Declared field types are parsed (`syn::Type`) and kept in `RsonFieldDecl::ty` for a future type check; nothing
+  reads them yet.
 - Every recursion into a nested value goes through `RsonDeserializer::child` (deserializer) or `enter` / `leave`
   (serializer) so that the recursion limit holds.
 - Positions and snippets come from `proc_macro2` spans, which requires its `span-locations` feature.
@@ -109,8 +120,10 @@ crates.io and docs.rs).
 
 ## Format notes
 
-- A document is a sequence of `let name = expr;` statements followed by one trailing expression. Any other statement
-  is an `UnsupportedStmt` error.
+- A document is a sequence of `let`, `use`, `struct` and `enum` statements followed by one trailing expression. Any
+  other statement is an `UnsupportedStmt` error.
+- Declarations give defaults (used only with a bare `..`) and restrict field and variant names; `use` imports
+  declared types and module values, never variables. See `docs/grammar.md`.
 - Variables form one flat namespace: defining a name twice is a `DuplicateVar` error, and a variable may be used
   before its `let` (forward reference).
 - Parentheses around a single value are transparent (`(1)` is `1`); a one-element tuple is `(1,)`.

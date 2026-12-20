@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Format changes
+
+- Declarations: `struct Name { field: Type = default }` and `enum Name { ... }`. A bare `..` in a value takes
+  missing fields from the declared defaults; fields and variants that are not declared are an error. Field
+  types are parsed but not checked.
+- Modules: `use package::user::{self, User};` imports declared types and the values of other documents.
+  Paths start with `package`, `self`, `super` or a child module name.
+- **Breaking:** `struct`, `enum` and `use` statements were an `UnsupportedStmt` error and now have a meaning.
+
+### API changes
+
+- `from_file`, `Options::from_file`, `RsonDeBuilder::from_file` read a file as the entry module of a package
+  rooted at its directory.
+- `RsonLoader` with `FsLoader` and `MemoryLoader`; `RsonDeBuilder::with_loader`, `from_module`, `package`.
+- `RsonDeError` has a `module` field, and errors in named modules are displayed as
+  `module:line:column: message`.
+- New error kinds: `ModuleNotFound`, `ItemNotFound`, `NoModuleValue`, `DuplicateName`, `UndeclaredField`,
+  `UndeclaredVariant`.
+- **Breaking:** `RsonDeError` has a new public field, so it can no longer be built with a struct literal
+  of two fields.
+- **Breaking:** name resolution moved from `RsonParser` to the new `RsonPackage` (`resolve_expr`,
+  `find_field_init_expr`, `find_var_init_expr` now work on `RsonScoped`, an expression with its module).
+  `RsonParser::new` is private; `RsonDeserializer::new` and `new_with_expr` take a package;
+  `resolve_expr` / `resolve_current_expr` are replaced by `resolve`; the accessors take `RsonScoped` fields.
+
 ## [0.3.0] - 2026-12-19
 
 The crate has been rewritten. Documents are now parsed as Rust code with `syn`, and both the format and the

@@ -149,11 +149,21 @@ fn recursive_variable() {
 
 #[test]
 fn unsupported_statement() {
-    let err = error::<u8>("let a = 1;\nuse std::fmt;\na");
+    let err = error::<u8>("let a = 1;\nfn f() {}\na");
     assert!(matches!(err.kind, RsonDeErrorKind::UnsupportedStmt(_)), "{err:?}");
-    assert_eq!(err.to_string(), "2:1: Unsupported statement `use std::fmt;`");
+    assert_eq!(err.to_string(), "2:1: Unsupported statement `fn f() {}`");
 
-    assert_eq!(message::<u8>("struct A;\n1"), "1:1: Unsupported statement `struct A;`");
+    assert_eq!(message::<u8>("mod a;\n1"), "1:1: Unsupported statement `mod a;`");
+    assert_eq!(
+        message::<u8>("const A: u8 = 1;\nA"),
+        "1:1: Unsupported statement `const A: u8 = 1;`"
+    );
+    assert_eq!(message::<u8>("use a::*;\n1"), "1:1: Unsupported statement `use a::*;`");
+    assert_eq!(
+        message::<u8>("use ::a::B;\n1"),
+        "1:1: Unsupported statement `use ::a::B;`"
+    );
+    assert_eq!(message::<u8>("1\n2"), "2:1: unexpected token, expected `;`");
     assert_eq!(
         message::<u8>("let (a, b) = (1, 2);\na"),
         "1:1: Unsupported statement `let (a, b) = (1, 2);`"

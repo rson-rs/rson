@@ -150,6 +150,7 @@ fn error_span() {
             start: Position { line: 3, column: 16 },
             end: Position { line: 3, column: 20 },
         }),
+        module: Some(Box::default()),
     });
     assert_eq!(err.position(), Some(Position { line: 3, column: 16 }));
     assert_eq!(err.span.unwrap().to_string(), "3:16-3:20");

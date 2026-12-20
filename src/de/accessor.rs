@@ -7,6 +7,7 @@ use syn::{Expr, ExprCall, Ident};
 
 use super::RsonDeserializer;
 use super::error::{RsonDeError, RsonDeResult};
+use super::package::RsonScoped;
 use super::parser::ident_name;
 
 /// Access to the elements of an array, tuple or call.
@@ -39,7 +40,9 @@ impl<'a, 'de> SeqAccess<'de> for RsonSeqAccessor<'a> {
         self.index += 1;
 
         let deserializer = self.deserializer.child(elem)?;
-        seed.deserialize(deserializer).map(Some).map_err(|err| err.at(*elem))
+        seed.deserialize(deserializer)
+            .map(Some)
+            .map_err(|err| deserializer.locate(err, *elem))
     }
 
     fn size_hint(&self) -> Option<usize> {
@@ -93,7 +96,7 @@ impl<'a, 'de> MapAccess<'de> for RsonMapAccessor<'a> {
         let deserializer = self.deserializer.child(key_expr)?;
         seed.deserialize(deserializer)
             .map(Some)
-            .map_err(|err| err.at(*key_expr))
+            .map_err(|err| deserializer.locate(err, *key_expr))
     }
 
     fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
@@ -104,7 +107,8 @@ impl<'a, 'de> MapAccess<'de> for RsonMapAccessor<'a> {
         self.index += 1;
 
         let deserializer = self.deserializer.child(val_expr)?;
-        seed.deserialize(deserializer).map_err(|err| err.at(val_expr))
+        seed.deserialize(deserializer)
+            .map_err(|err| deserializer.locate(err, val_expr))
     }
 
     fn size_hint(&self) -> Option<usize> {
@@ -116,7 +120,7 @@ impl<'a, 'de> MapAccess<'de> for RsonMapAccessor<'a> {
 pub struct RsonFieldMapAccessor<'a> {
     deserializer: RsonDeserializer<'a>,
     struct_name: &'a str,
-    elems: Vec<(&'a Ident, &'a Expr)>,
+    elems: Vec<(&'a Ident, RsonScoped<'a>)>,
     index: usize,
 }
 
@@ -124,7 +128,7 @@ impl<'a> RsonFieldMapAccessor<'a> {
     pub fn new(
         deserializer: RsonDeserializer<'a>,
         struct_name: &'a str,
-        elems: impl IntoIterator<Item = (&'a Ident, &'a Expr)>,
+        elems: impl IntoIterator<Item = (&'a Ident, RsonScoped<'a>)>,
     ) -> Self {
         Self {
             deserializer,
@@ -149,18 +153,19 @@ impl<'a, 'de> MapAccess<'de> for RsonFieldMapAccessor<'a> {
         let deserializer: StringDeserializer<RsonDeError> = ident_name(field).into_deserializer();
         seed.deserialize(deserializer)
             .map(Some)
-            .map_err(|err| err.with_outer(self.struct_name).at(*field))
+            .map_err(|err| self.deserializer.locate(err.with_outer(self.struct_name), *field))
     }
 
     fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
     where
         V: DeserializeSeed<'de>,
     {
-        let (_, val_expr) = self.elems[self.index];
+        let (_, value) = self.elems[self.index];
         self.index += 1;
 
-        let deserializer = self.deserializer.child(val_expr)?;
-        seed.deserialize(deserializer).map_err(|err| err.at(val_expr))
+        let deserializer = self.deserializer.child_scoped(value)?;
+        seed.deserialize(deserializer)
+            .map_err(|err| deserializer.locate(err, value.expr))
     }
 
     fn size_hint(&self) -> Option<usize> {

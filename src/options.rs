@@ -1,4 +1,5 @@
 use std::io;
+use std::path::Path;
 
 use serde::Serialize;
 use serde::de::{Deserialize, DeserializeOwned, DeserializeSeed};
@@ -97,6 +98,11 @@ impl Options {
         let mut input = String::new();
         reader.read_to_string(&mut input)?;
         self.from_str(&input)
+    }
+
+    /// Deserializes a value from a file, the entry module of a package rooted at its directory.
+    pub fn from_file<T: DeserializeOwned>(&self, path: impl AsRef<Path>) -> RsonDeResult<T> {
+        de::builder().with_options(self.clone()).from_file(path)?.deserialize()
     }
 
     /// Serializes a value without whitespace.

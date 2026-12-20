@@ -14,7 +14,7 @@ readme = "README.md"
 categories = ["encoding", "config", "parser-implementations"]
 repository = "https://github.com/rson-rs/rson"
 documentation = "https://docs.rs/rson_rs/"
-exclude = [".github", ".rustfmt.toml", ".taplo.toml", "AGENTS.md", "tests/rsons/complex"]
+exclude = [".github", ".rustfmt.toml", ".taplo.toml", "AGENTS.md", "issues"]
 
 [dependencies]
 itoa = "1.0"

@@ -1,4 +1,4 @@
-use package::user::{User, UserRole}
+use package::user::{User, UserRole};
 use super::user::address::{self, Address};
 
 let default_address = address;

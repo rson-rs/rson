@@ -1,31 +1,65 @@
 //! Parsing of documents and resolution of variables.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
 use std::str::FromStr;
-use std::{fmt, ptr};
 
 use proc_macro2::{Span, TokenStream, TokenTree};
 use syn::parse::{Parse, ParseStream, Parser};
 use syn::punctuated::Punctuated;
-use syn::{Expr, ExprCall, ExprMacro, ExprPath, Ident, Local, Macro, Member, Pat, Stmt, StmtMacro, Token};
+use syn::{Attribute, Expr, ExprCall, ExprPath, Ident, Item, ItemUse, Local, Macro, Pat, Stmt, Token, UseTree};
 
+use super::decl::{RsonDecl, RsonEnumDecl, RsonStructDecl};
 use crate::de::error::{RsonDeError, RsonDeErrorKind, RsonDeResult, snippet};
 use crate::options::Options;
-
-const MAX_RESOLVE_DEPTH: usize = 128;
 
 const NESTING_KEYWORDS: &[&str] = &[
     "as", "async", "await", "box", "break", "const", "continue", "dyn", "else", "for", "if", "impl", "in", "let",
     "loop", "match", "move", "mut", "ref", "return", "static", "unsafe", "while", "yield",
 ];
 
-/// A parsed document: its variables and its trailing expression.
+/// A parsed document: its variables, declarations, imports and trailing expression.
 #[derive(Default, Clone)]
 pub struct RsonParser {
+    /// The path of the document as a module of its package; empty for a document that is not a named module.
+    pub path: Vec<String>,
     /// The expressions of the `let` statements by variable name.
     pub vars: HashMap<String, Box<Expr>>,
     /// The trailing expression, the value of the document.
     pub return_expr: Option<Expr>,
+    /// The `struct` and `enum` declarations by name.
+    pub decls: HashMap<String, RsonDecl>,
+    /// The `use` statements, one entry per imported name.
+    pub uses: Vec<RsonUse>,
+    /// The imported names with the modules they refer to. Filled when the package is loaded.
+    pub imports: HashMap<String, RsonImport>,
+}
+
+/// One name imported by a `use` statement.
+#[derive(Clone)]
+pub struct RsonUse {
+    /// The path as written, without the `self` of `path::{self}`.
+    pub segments: Vec<Ident>,
+    /// Whether the path names a module itself (`path::{self}`).
+    pub is_self: bool,
+    /// The new name given with `as`.
+    pub alias: Option<Ident>,
+}
+
+impl RsonUse {
+    /// The name under which the import is visible in the document.
+    pub fn name(&self) -> Option<&Ident> {
+        self.alias.as_ref().or(self.segments.last())
+    }
+}
+
+/// What an imported name refers to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RsonImport {
+    /// The path of the module.
+    pub module: Vec<String>,
+    /// The name of a type declared in the module; `None` if the import is the module itself.
+    pub item: Option<String>,
 }
 
 impl fmt::Debug for RsonParser {
@@ -35,10 +69,15 @@ impl fmt::Debug for RsonParser {
             .iter()
             .map(|(name, expr)| (name, snippet(expr.as_ref())))
             .collect();
+        let decls: BTreeSet<_> = self.decls.keys().collect();
+        let imports: BTreeMap<_, _> = self.imports.iter().collect();
 
         f.debug_struct("RsonParser")
+            .field("path", &self.path)
             .field("vars", &vars)
             .field("return_expr", &self.return_expr.as_ref().map(snippet))
+            .field("decls", &decls)
+            .field("imports", &imports)
             .finish()
     }
 }
@@ -51,6 +90,14 @@ impl FromStr for RsonParser {
     }
 }
 
+enum RsonStmt {
+    Use(ItemUse),
+    Struct(RsonStructDecl),
+    Enum(RsonEnumDecl),
+    Value(Expr),
+    Other(Box<Stmt>),
+}
+
 impl RsonParser {
     /// Parses a document, checking its nesting depth against the options.
     pub fn parse(input: &str, options: &Options) -> RsonDeResult<Self> {
@@ -60,52 +107,53 @@ impl RsonParser {
                 .map_err(|span| RsonDeError::new(RsonDeErrorKind::ExceededRecursionLimit, Some(span.into())))?;
         }
 
-        let statements = options.with_stack(|| syn::Block::parse_within.parse2(tokens))?;
+        let statements = options.with_stack(|| parse_statements.parse2(tokens))?;
         Self::new(statements)
     }
 
-    /// Builds a document from parsed Rust statements.
-    pub fn new(mut statements: Vec<Stmt>) -> RsonDeResult<Self> {
-        let return_expr = match statements.pop() {
-            Some(Stmt::Expr(expr, None)) => Some(expr),
-            Some(Stmt::Macro(StmtMacro {
-                attrs,
-                mac,
-                semi_token: None,
-            })) => Some(Expr::Macro(ExprMacro { attrs, mac })),
-            Some(stmt) => {
-                statements.push(stmt);
-                None
-            },
-            None => None,
-        };
+    fn new(statements: Vec<RsonStmt>) -> RsonDeResult<Self> {
+        let mut parser = Self::default();
+        let count = statements.len();
 
-        let mut vars = HashMap::new();
-
-        for stmt in statements {
+        for (index, stmt) in statements.into_iter().enumerate() {
             match stmt {
-                Stmt::Local(Local {
-                    pat: Pat::Ident(pat),
-                    init: Some(init),
-                    ..
-                }) if init.diverge.is_none() => {
-                    let name = pat.ident.to_string();
-                    if vars.contains_key(&name) {
-                        return Err(RsonDeError::duplicate_var(&pat.ident));
-                    }
-                    vars.insert(name, init.expr);
+                RsonStmt::Use(item) => flatten_use(&item, &mut parser.uses)?,
+                RsonStmt::Struct(decl) => parser.add_decl(RsonDecl::Struct(decl))?,
+                RsonStmt::Enum(decl) => parser.add_decl(RsonDecl::Enum(decl))?,
+                RsonStmt::Value(expr) if index + 1 == count => parser.return_expr = Some(expr),
+                RsonStmt::Value(expr) => return Err(RsonDeError::unsupported_stmt(&Stmt::Expr(expr, None))),
+                RsonStmt::Other(stmt) => match *stmt {
+                    Stmt::Local(Local {
+                        pat: Pat::Ident(pat),
+                        init: Some(init),
+                        ..
+                    }) if init.diverge.is_none() => {
+                        let name = pat.ident.to_string();
+                        if parser.vars.contains_key(&name) {
+                            return Err(RsonDeError::duplicate_var(&pat.ident));
+                        }
+                        parser.vars.insert(name, init.expr);
+                    },
+                    stmt => return Err(RsonDeError::unsupported_stmt(&stmt)),
                 },
-                stmt => return Err(RsonDeError::unsupported_stmt(&stmt)),
             }
         }
 
-        Ok(Self { vars, return_expr })
+        Ok(parser)
     }
 
-    /// Whether the document has neither variables nor a trailing expression.
+    fn add_decl(&mut self, decl: RsonDecl) -> RsonDeResult<()> {
+        let name = ident_name(decl.name());
+        if self.decls.contains_key(&name) {
+            return Err(RsonDeError::spanned(RsonDeErrorKind::DuplicateName(name), decl.name()));
+        }
+        self.decls.insert(name, decl);
+        Ok(())
+    }
+
+    /// Whether the document has no statements and no trailing expression.
     pub fn is_empty(&self) -> bool {
-        let Self { vars, return_expr } = self;
-        vars.is_empty() && return_expr.is_none()
+        self.vars.is_empty() && self.return_expr.is_none() && self.decls.is_empty() && self.uses.is_empty()
     }
 
     /// The expression of a variable.
@@ -113,148 +161,101 @@ impl RsonParser {
         self.vars.get(var_name.as_ref()).map(AsRef::as_ref)
     }
 
-    /// Follows variables, field accesses and parentheses to the expression that holds the value.
-    pub fn resolve_expr<'a>(&'a self, mut expr: &'a Expr) -> RsonDeResult<&'a Expr> {
-        for _ in 0..MAX_RESOLVE_DEPTH {
-            let resolved = match expr {
-                Expr::Field(field) => self.find_field_init_expr(&field.base, &field.member)?,
-                Expr::Path(path) => self.find_var_init_expr(expr, &path.path)?,
-                Expr::Paren(paren) => &paren.expr,
-                Expr::Group(group) => &group.expr,
-                _ => return Ok(expr),
-            };
-
-            if ptr::eq(resolved, expr) {
-                return Ok(expr);
-            }
-            expr = resolved;
-        }
-
-        Err(RsonDeError::exceeded_recursion_limit(expr))
-    }
-
-    /// Finds the expression of `base.member`.
-    pub fn find_field_init_expr<'a>(&'a self, base: &'a Expr, member: &Member) -> RsonDeResult<&'a Expr> {
-        let mut state = FindInitState::default();
-        self.find_field_init_expr_inner(base, member, &mut state, false)
-    }
-
-    fn find_field_init_expr_inner<'a>(
-        &'a self,
-        base: &'a Expr,
-        member: &Member,
-        state: &mut FindInitState,
-        nested: bool,
-    ) -> RsonDeResult<&'a Expr> {
-        state.enter(base)?;
-
-        let mut base_init = match base {
-            Expr::Field(field) => self.find_field_init_expr_inner(&field.base, &field.member, state, true)?,
-            Expr::Path(path) => self.find_var_init_expr_inner(base, &path.path, state, nested)?,
-            _ => return Err(RsonDeError::unexpected("variable or field access", base)),
-        };
-
-        loop {
-            state.enter(base_init)?;
-
-            base_init = match base_init {
-                Expr::Field(field) => self.find_field_init_expr_inner(&field.base, &field.member, state, true)?,
-                Expr::Path(path) if path.path.segments.len() > 1 || is_expr_path_none(base_init) => {
-                    return Ok(base_init);
-                },
-                Expr::Path(path) => {
-                    let init = self.find_var_init_expr_inner(base_init, &path.path, state, true)?;
-                    if ptr::eq(init, base_init) {
-                        return Err(match path.path.get_ident() {
-                            Some(ident) => RsonDeError::unknown_var(ident),
-                            None => RsonDeError::unexpected("variable", base_init),
-                        });
-                    }
-                    init
-                },
-                Expr::Paren(paren) => &paren.expr,
-                _ => break,
-            };
-        }
-
-        let field_init = match (base_init, member) {
-            (Expr::Struct(struct_expr), Member::Named(_)) => struct_expr
-                .fields
-                .iter()
-                .find(|field| &field.member == member)
-                .map(|field| &field.expr),
-            (Expr::Tuple(tuple), Member::Unnamed(index)) => tuple.elems.get(index.index as usize),
-            _ => None,
-        };
-
-        field_init.ok_or_else(|| {
-            let name = match member {
-                Member::Named(ident) => ident.to_string(),
-                Member::Unnamed(index) => index.index.to_string(),
-            };
-            let kind = RsonDeErrorKind::NoField {
-                field: name,
-                base: snippet(base_init),
-            };
-            RsonDeError::spanned(kind, member)
-        })
-    }
-
-    /// Finds the expression of the variable named by `path`; returns `source` if there is no such variable.
-    pub fn find_var_init_expr<'a>(&'a self, source: &'a Expr, path: &syn::Path) -> RsonDeResult<&'a Expr> {
-        let mut state = FindInitState::default();
-        self.find_var_init_expr_inner(source, path, &mut state, false)
-    }
-
-    fn find_var_init_expr_inner<'a>(
-        &'a self,
-        source: &'a Expr,
-        path: &syn::Path,
-        state: &mut FindInitState,
-        nested: bool,
-    ) -> RsonDeResult<&'a Expr> {
-        state.enter(source)?;
-
-        let Some(name) = path.get_ident().map(|ident| ident.to_string()) else {
-            // Not a var
-            return Ok(source);
-        };
-
-        let Some(init) = self.vars.get(&name) else {
-            // Not a var
-            return Ok(source);
-        };
-
-        if !nested {
-            if state.watched_names.contains(&name) {
-                return Err(RsonDeError::spanned(RsonDeErrorKind::RecursiveVar(name), source));
-            }
-            state.watched_names.insert(name);
-        }
-
-        let init = init.as_ref();
-        match init {
-            Expr::Field(field) => self.find_field_init_expr_inner(&field.base, &field.member, state, false),
-            Expr::Path(path) => self.find_var_init_expr_inner(init, &path.path, state, false),
-            _ => Ok(init),
+    /// The path of the document as a module (`user::address`); `None` for a document that is not a named
+    /// module.
+    pub fn label(&self) -> Option<String> {
+        if self.path.is_empty() {
+            None
+        } else {
+            Some(self.path.join("::"))
         }
     }
 }
 
-/// The state of one variable resolution: visited names and depth.
-#[derive(Debug, Default)]
-pub struct FindInitState {
-    pub watched_names: HashSet<String>,
-    pub depth: usize,
+fn parse_statements(input: ParseStream) -> syn::Result<Vec<RsonStmt>> {
+    let mut statements = Vec::new();
+
+    while !input.is_empty() {
+        input.call(Attribute::parse_outer)?;
+
+        let stmt = if input.peek(Token![use]) {
+            RsonStmt::Use(input.parse()?)
+        } else if input.peek(Token![struct]) {
+            RsonStmt::Struct(input.parse()?)
+        } else if input.peek(Token![enum]) {
+            RsonStmt::Enum(input.parse()?)
+        } else if input.peek(Token![let]) || is_item_start(input) {
+            RsonStmt::Other(Box::new(input.parse()?))
+        } else {
+            let expr: Expr = input.parse()?;
+            if input.peek(Token![;]) {
+                RsonStmt::Other(Box::new(Stmt::Expr(expr, Some(input.parse()?))))
+            } else if input.is_empty() {
+                RsonStmt::Value(expr)
+            } else {
+                return Err(input.error("unexpected token, expected `;`"));
+            }
+        };
+        statements.push(stmt);
+    }
+
+    Ok(statements)
 }
 
-impl FindInitState {
-    fn enter(&mut self, expr: &Expr) -> RsonDeResult<()> {
-        self.depth += 1;
-        if self.depth > MAX_RESOLVE_DEPTH {
-            return Err(RsonDeError::exceeded_recursion_limit(expr));
+fn is_item_start(input: ParseStream) -> bool {
+    input.peek(Token![fn])
+        || input.peek(Token![mod])
+        || input.peek(Token![const])
+        || input.peek(Token![static])
+        || input.peek(Token![impl])
+        || input.peek(Token![trait])
+        || input.peek(Token![type])
+        || input.peek(Token![extern])
+        || input.peek(Token![pub])
+        || input.peek(Token![unsafe])
+        || input.peek(Token![async])
+        || input.peek(Token![macro])
+}
+
+fn flatten_use(item: &ItemUse, uses: &mut Vec<RsonUse>) -> RsonDeResult<()> {
+    fn flatten(tree: &UseTree, prefix: &mut Vec<Ident>, uses: &mut Vec<RsonUse>) -> bool {
+        let mut leaf = |ident: &Ident, alias: Option<&Ident>, prefix: &[Ident]| {
+            let mut segments = prefix.to_vec();
+            let is_self = ident == "self" && !segments.is_empty();
+            if !is_self {
+                segments.push(ident.clone());
+            }
+            uses.push(RsonUse {
+                segments,
+                is_self,
+                alias: alias.cloned(),
+            });
+        };
+
+        match tree {
+            UseTree::Path(path) => {
+                prefix.push(path.ident.clone());
+                let is_supported = flatten(&path.tree, prefix, uses);
+                prefix.pop();
+                is_supported
+            },
+            UseTree::Name(name) => {
+                leaf(&name.ident, None, prefix);
+                true
+            },
+            UseTree::Rename(rename) => {
+                leaf(&rename.ident, Some(&rename.rename), prefix);
+                true
+            },
+            UseTree::Group(group) => group.items.iter().all(|tree| flatten(tree, prefix, uses)),
+            UseTree::Glob(_) => false,
         }
+    }
+
+    if item.leading_colon.is_none() && flatten(&item.tree, &mut Vec::new(), uses) {
         Ok(())
+    } else {
+        Err(RsonDeError::unsupported_stmt(&Stmt::Item(Item::Use(item.clone()))))
     }
 }
 

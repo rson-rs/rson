@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Other entry points: `from_bytes`, `from_reader`, `from_str_seed`, `to_writer_compact`, `to_writer_pretty`,
+Other entry points: `from_file`, `from_bytes`, `from_reader`, `from_str_seed`, `to_writer_compact`, `to_writer_pretty`,
 and the builders `de::builder()`, `ser::compact()`, `ser::pretty()` described below.
 
 ### Syntax
@@ -169,6 +169,72 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `Server { host, .. }` is the field shorthand for `host: host`.
 - `..base` takes the fields that are not listed from another struct value.
 - A bare `..` leaves the remaining fields to the defaults of the Rust type (`#[serde(default)]`).
+
+#### Declarations and modules
+
+A document can declare the structs and enums it uses. A declaration gives default values to fields and lets
+the parser reject misspelled field and variant names. Declarations and whole documents can be shared between
+files with `use`.
+
+```rust
+use rson_rs::de::{self, loader::MemoryLoader};
+use serde::Deserialize;
+
+#[derive(Debug, PartialEq, Deserialize)]
+struct Server {
+    host: String,
+    port: u16,
+    tls: bool,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let loader = MemoryLoader::new()
+        .with_module(
+            "server",
+            r#"
+            struct Server {
+                host: String,
+                port: u16 = 443,
+                tls: bool = true,
+            }
+
+            // The value of this module.
+            Server { host: "example.org", .. }
+            "#,
+        )
+        .with_module(
+            "main",
+            r#"
+            use package::server::{self, Server};
+
+            [
+                server,
+                Server { host: "backup.example.org", port: 8443, .. },
+                Server { tls: false, ..server },
+            ]
+            "#,
+        );
+
+    let servers: Vec<Server> = de::builder().with_loader(loader).from_module("main")?.deserialize()?;
+    assert_eq!(servers[0], Server { host: "example.org".into(), port: 443, tls: true });
+    assert_eq!(servers[1], Server { host: "backup.example.org".into(), port: 8443, tls: true });
+    assert_eq!(servers[2], Server { host: "example.org".into(), port: 443, tls: false });
+    Ok(())
+}
+```
+
+- `struct Name { field: Type = default, ... }` and `enum Name { ... }` declare a type. Field types are
+  written as Rust types but are not checked yet.
+- A bare `..` in a value takes the missing fields from the defaults of the declaration; without `..` a
+  missing field is left to the Rust type, as before.
+- A value of a declared struct or enum may only use the declared fields and variants.
+- A module is a document. With files, `rson_rs::from_file("config/main.rson")` reads the module `main` of the
+  package in `config/`; `user::address` is `config/user/address.rson`. Other sources implement `RsonLoader`.
+- `use` paths start with `package` (the root), `self`, `super`, or the name of a child module.
+- `use` imports declared types, and modules themselves (`use package::server;` or `server::{self}`). An
+  imported module stands for its value, the trailing expression of its document. Variables are private to
+  their document.
+- Errors in a named module are reported with its path: `server:5:17: Expected u16, found "http"`.
 
 #### Comments
 

@@ -73,12 +73,17 @@ impl fmt::Display for Span {
 
 /// A deserialization error: what went wrong and where.
 ///
-/// It is displayed as `line:column: message`.
+/// It is displayed as `line:column: message`, or `module:line:column: message` for an error in a named
+/// module.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RsonDeError {
     pub kind: RsonDeErrorKind,
     /// The part of the document the error refers to, if it refers to one.
     pub span: Option<Span>,
+    /// The path of the module the span belongs to (`["user", "address"]`); it is empty for a document that is
+    /// not a named module. `None` if the error has no span. It is boxed to keep the error small.
+    #[allow(clippy::box_collection)]
+    pub module: Option<Box<Vec<String>>>,
 }
 
 /// The kind of a [`RsonDeError`].
@@ -137,6 +142,30 @@ pub enum RsonDeErrorKind {
     #[error("{0}")]
     Syntax(String),
 
+    /// A `use` statement names a module that the loader does not have.
+    #[error("Module `{0}` not found")]
+    ModuleNotFound(String),
+
+    /// A `use` statement names something that is neither a declared type nor a module.
+    #[error("No type or module `{item}` in module `{module}`")]
+    ItemNotFound { item: String, module: String },
+
+    /// A module is used as a value but its document has no trailing expression.
+    #[error("Module `{0}` has no value")]
+    NoModuleValue(String),
+
+    /// A type is declared or imported more than once in a module.
+    #[error("Name `{0}` is already defined")]
+    DuplicateName(String),
+
+    /// A struct value has a field that the declaration of the struct does not have.
+    #[error("No field `{field}` in declared struct `{decl}`")]
+    UndeclaredField { field: String, decl: String },
+
+    /// An enum value names a variant that the declaration of the enum does not have.
+    #[error("No variant `{variant}` in declared enum `{decl}`")]
+    UndeclaredVariant { variant: String, decl: String },
+
     /// The data is nested deeper than [`Options::recursion_limit`](crate::Options::recursion_limit).
     #[error("Exceeded recursion limit")]
     ExceededRecursionLimit,
@@ -177,7 +206,11 @@ pub enum RsonDeErrorKind {
 impl RsonDeError {
     /// Creates an error.
     pub fn new(kind: RsonDeErrorKind, span: Option<Span>) -> Self {
-        Self { kind, span }
+        Self {
+            kind,
+            span,
+            module: None,
+        }
     }
 
     /// Creates an error that refers to a syntax node.
@@ -220,6 +253,14 @@ impl RsonDeError {
         self
     }
 
+    /// Sets the module of the span, unless the error already has one.
+    pub fn in_module(mut self, module: &[String]) -> Self {
+        if self.module.is_none() && self.span.is_some() {
+            self.module = Some(Box::new(module.to_vec()));
+        }
+        self
+    }
+
     /// Sets the struct or enum name of a field or variant error, unless it already has one.
     pub fn with_outer(mut self, name: &str) -> Self {
         if let RsonDeErrorKind::UnknownVariant { outer, .. }
@@ -241,9 +282,12 @@ impl RsonDeError {
 
 impl fmt::Display for RsonDeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.span {
-            Some(span) => write!(f, "{}: {}", span.start, self.kind),
-            None => self.kind.fmt(f),
+        match (&self.module, &self.span) {
+            (Some(module), Some(span)) if !module.is_empty() => {
+                write!(f, "{}:{}: {}", module.join("::"), span.start, self.kind)
+            },
+            (_, Some(span)) => write!(f, "{}: {}", span.start, self.kind),
+            (_, None) => self.kind.fmt(f),
         }
     }
 }

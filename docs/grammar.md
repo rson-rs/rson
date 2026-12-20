@@ -12,12 +12,16 @@ rules for types that describe themselves (`serde_json::Value`, untagged enums an
 
 ```ebnf
 document   = { statement }, [ value ] ;
-statement  = "let", IDENT, "=", value, ";" ;
+statement  = let | use | struct | enum ;
+let        = "let", IDENT, "=", value, ";" ;
 ```
 
 The trailing value is the value of the document. A document without it can only be read variable by
-variable (`RsonDeBuilder::deserialize_var`). Any other Rust statement or item (`use`, `struct`, `fn`,
-`let` with a pattern or a type, an expression followed by `;`) is an error.
+variable (`RsonDeBuilder::deserialize_var`), or used for its declarations. Any other Rust statement or item
+(`fn`, `mod`, `const`, `let` with a pattern or a type, an expression followed by `;`) is an error.
+
+`use`, `struct` and `enum` statements are described under [Declarations](#declarations) and
+[Modules](#modules).
 
 ## Values
 
@@ -62,6 +66,64 @@ A `let` statement gives a name to a value.
 - `value.name` and `value.0` select a field of a struct value or an element of a tuple value. The base
   must be a variable or another selection.
 - In a struct, `name` alone is short for `name: name`.
+
+## Declarations
+
+```ebnf
+struct      = "struct", IDENT, ( "{", [ field_decls ], "}" | "(", [ types ], ")", ";" | ";" ) ;
+enum        = "enum", IDENT, "{", [ variant, { ",", variant }, [ "," ] ], "}" ;
+variant     = IDENT, [ "{", [ field_decls ], "}" | "(", [ types ], ")" ] ;
+field_decls = field_decl, { ",", field_decl }, [ "," ] ;
+field_decl  = IDENT, ":", TYPE, [ "=", value ] ;
+types       = TYPE, { ",", TYPE }, [ "," ] ;
+```
+
+`TYPE` is any Rust type. Types are parsed but not checked: they document the value, and the Rust type the
+document is read into decides what is accepted.
+
+A declaration applies to the struct values of its name (`Name { ... }`) and, for an enum, to the values
+written with the enum name (`Name::Variant ...`) or read into a Rust enum of that name. It is found in the
+document itself or among the names the document imports.
+
+- **Field names.** A value may only have the fields of the declaration.
+- **Variant names.** A value may only name the variants of the declaration.
+- **Defaults.** In a value that ends with a bare `..`, each declared field that is missing and has a default
+  takes it. This also holds for a value used as the base of `..base`. Without `..`, defaults are not used.
+  The default is an ordinary value, evaluated in the document of the declaration: it may use the variables
+  and imports of that document.
+
+A name can be declared or imported only once per document. Types and variables are separate: a variable
+may have the name of a type.
+
+## Modules
+
+```ebnf
+use        = "use", use_tree, ";" ;
+use_tree   = IDENT, "::", use_tree | IDENT, [ "as", IDENT ] | "{", [ use_tree, { ",", use_tree }, [ "," ] ], "}" ;
+```
+
+A module is a document with a path, such as `user::address`. Modules come from an `RsonLoader`: `FsLoader`
+maps `user::address` to `<root>/user/address.rson`, `MemoryLoader` holds texts by path. The package root is
+the empty path; a document parsed from a string is the root, and a file `<root>/main.rson` is the module
+`main`.
+
+A `use` path starts with:
+
+- `package`: the root of the package (`crate` is accepted as a synonym);
+- `self`: the current module;
+- `super`, possibly repeated: the parent module;
+- anything else: a child of the current module, as with `self::`.
+
+The last name of a path is looked up first as a type declared in the module named by the rest of the path,
+then as a module. `path::{self}` always means the module `path`. Glob imports (`*`) and paths with a leading
+`::` are not supported.
+
+- An imported type is used like a type declared in the document.
+- An imported module is used like a variable whose value is the trailing value of that module; fields can
+  be selected from it (`address.city`). A module without a trailing value cannot be used this way.
+- Variables are private: `let` names cannot be imported.
+- All modules named by `use` statements are loaded when the entry document is parsed, including the ones
+  imported by other modules. Modules may import each other.
 
 ## Types
 
